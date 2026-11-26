@@ -172,6 +172,26 @@ def test_lease_expiry_lets_next_round_start(tmp_path):
     assert not plugin.turn_lock._locks["Bot-A"].locked()
 
 
+def test_queue_settings_from_plugin_config(tmp_path):
+    """配置页把两项收在 wake 分组里；顶层同名键也认，非法值回默认。"""
+    grouped = make_plugin(
+        tmp_path / "grouped",
+        wake={"global_wait_timeout": 30, "global_lease": 90},
+    )
+    assert grouped.turn_lock.wait_timeout == 30
+    assert grouped.turn_lock.lease == 90
+
+    flat = make_plugin(
+        tmp_path / "flat", global_wait_timeout=45, global_lease=180
+    )
+    assert flat.turn_lock.wait_timeout == 45
+    assert flat.turn_lock.lease == 180
+
+    default = make_plugin(tmp_path / "default", wake={"global_wait_timeout": 0})
+    assert default.turn_lock.wait_timeout == turn_lock.DEFAULT_WAIT_TIMEOUT
+    assert default.turn_lock.lease == turn_lock.DEFAULT_LEASE
+
+
 def test_group_message_does_not_take_lock(tmp_path):
     plugin = make_plugin(tmp_path)
     group_event = FakeEvent(private=False)
