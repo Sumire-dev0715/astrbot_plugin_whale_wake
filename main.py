@@ -247,9 +247,13 @@ class WhaleWakePlugin(Star):
                 event.set_extra(skip_runtime.SKIP_BEGIN, None)
         finally:
             self.turn_lock.mark_agent_done()
-            # 不回或这轮本来就没有可发的正文：agent 结束就是这轮结束；
+            # 不回、模型报错或这轮本来就没有可发的正文：agent 结束就是这轮结束；
             # 正常回复要等消息发完再放锁（release_after_message）。
-            if skipped or not self._response_has_content(llm_response):
+            if (
+                skipped
+                or getattr(llm_response, "role", "") == "err"
+                or not self._response_has_content(llm_response)
+            ):
                 self.turn_lock.release_current()
 
     @staticmethod

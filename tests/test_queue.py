@@ -274,6 +274,7 @@ def test_skip_and_empty_response_release_lock_at_agent_done(tmp_path):
     plugin = make_plugin(tmp_path)
     empty_event = FakeEvent(sender_id="1")
     skip_event = FakeEvent(sender_id="2")
+    error_event = FakeEvent(sender_id="3")
 
     async def scenario():
         await plugin.queue_private_turn(empty_event)
@@ -281,6 +282,14 @@ def test_skip_and_empty_response_release_lock_at_agent_done(tmp_path):
         # 空回复不会走发送阶段，agent 结束就放锁
         empty = types.SimpleNamespace(completion_text="", result_chain=None)
         await plugin.rewrite_skip_turn(empty_event, run_context, empty)
+        assert plugin.turn_lock._locks["Bot-A"].locked() is False
+
+        # 模型报错也一样：错误消息不经过 RespondStage
+        await plugin.queue_private_turn(error_event)
+        error = types.SimpleNamespace(
+            role="err", completion_text="出错了", result_chain=None
+        )
+        await plugin.rewrite_skip_turn(error_event, run_context, error)
         assert plugin.turn_lock._locks["Bot-A"].locked() is False
 
         # 不回也不会发消息，agent 结束就放锁
