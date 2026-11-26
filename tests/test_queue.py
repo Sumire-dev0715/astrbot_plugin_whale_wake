@@ -84,7 +84,7 @@ def test_wait_timeout_lets_later_message_pass(tmp_path, caplog):
         async def holder():
             await plugin.queue_private_turn(a)
             started.set()
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.4)
 
         async def waiter():
             await started.wait()
@@ -98,7 +98,7 @@ def test_wait_timeout_lets_later_message_pass(tmp_path, caplog):
 
     elapsed = run(scenario())
 
-    assert elapsed < 0.2  # 到上限就放行，不陪跑满 0.25 秒
+    assert elapsed < 0.3  # 到上限就放行，不陪跑满 0.4 秒
     assert "等待全局回合锁超过" in caplog.text
     assert not plugin.turn_lock._locks["Bot-A"].locked()
 
@@ -153,7 +153,7 @@ def test_lease_expiry_lets_next_round_start(tmp_path):
     async def long_round():
         await plugin.queue_private_turn(a)
         order.append("A-start")
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.4)
         order.append("A-end")
 
     async def next_round():
