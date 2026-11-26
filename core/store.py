@@ -10,8 +10,9 @@
 - ``send_streaks``     连发计数：主动发消息时对方一直没回的连发条数；
 - ``meta``             模式版本，睡眠状态等少量全局状态也放这里。
 
-后面两项（睡眠/唤醒、发给别的私聊、管理页）只在这套表上加读写，不改
-已有列的含义。行动记录没有自动清理逻辑（PLAN 3.13.1：全量保留）。
+睡眠/唤醒用 ``meta``、``pending_wakes``、``unread`` 三张表；发给别的私聊
+与管理页以后只在这套表上加读写，不改已有列的含义。行动记录没有自动清理
+逻辑（PLAN 3.13.1：全量保留）。
 """
 
 from __future__ import annotations
@@ -29,8 +30,8 @@ SCHEMA_VERSION = 1
 MAX_LOG_LIMIT = 50
 DEFAULT_LOG_LIMIT = 20
 
-# 3.13.6 列出的全部动作。现在执行的是不回、拉黑、解除拉黑；醒来、睡下、
-# 约唤醒、取消唤醒、被唤醒、主动发消息由后面两项写入。
+# 3.13.6 列出的全部动作。不回、拉黑、解除拉黑、醒来、睡下、约唤醒、取消
+# 唤醒、被唤醒已经会写入；主动发消息由后面一项写入。
 ACTION_WAKE = "wake"
 ACTION_SLEEP = "sleep"
 ACTION_SKIP = "skip"
@@ -137,6 +138,34 @@ class BlockRecord:
     created_at: float
 
 
+@dataclass(frozen=True)
+class PendingWake:
+    """一条约好的唤醒。``repeat_total`` / ``repeat_done`` 表示不定时唤醒的次数。"""
+
+    id: int
+    platform_id: str
+    umo: str
+    kind: str
+    due_at: float
+    window_end: float | None
+    repeat_total: int
+    repeat_done: int
+    note: str
+    created_at: float
+
+
+@dataclass(frozen=True)
+class UnreadRecord:
+    """一个会话里睡着时收到的未读。只记条数与时间，不记正文。"""
+
+    platform_id: str
+    umo: str
+    peer_name: str
+    count: int
+    first_at: float
+    last_at: float
+
+
 def parse_time(value: str | int | float | None, *, end_of_day: bool = False) -> float | None:
     """把 wake_log 的时间参数转成时间戳；空串表示不限。
 
@@ -180,6 +209,22 @@ def format_action(record: ActionRecord) -> str:
     if record.umo:
         parts.append(f"会话：{record.umo}")
     return " · ".join(parts)
+
+
+def _pending_from_row(row) -> PendingWake:
+    window_end = row["window_end"]
+    return PendingWake(
+        id=int(row["id"]),
+        platform_id=str(row["platform_id"]),
+        umo=str(row["umo"]),
+        kind=str(row["kind"]),
+        due_at=float(row["due_at"]),
+        window_end=None if window_end is None else float(window_end),
+        repeat_total=int(row["repeat_total"]),
+        repeat_done=int(row["repeat_done"]),
+        note=str(row["note"]),
+        created_at=float(row["created_at"]),
+    )
 
 
 class StateStore:
@@ -294,6 +339,217 @@ class StateStore:
             )
             for row in rows
         ]
+
+    # ------------------------------------------------------------ 全局状态
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        """读一个全局状态值；没有时返回默认值。睡眠状态也放在这里。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (str(key),)
+            ).fetchone()
+        return default if row is None else str(row["value"])
+
+    def set_meta(self, key: str, value: str) -> None:
+        """写一个全局状态值。"""
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                (str(key), str(value)),
+            )
+            conn.commit()
+
+    def delete_meta(self, key: str) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute("DELETE FROM meta WHERE key = ?", (str(key),))
+            conn.commit()
+
+    # ---------------------------------------------------------- 待唤醒
+
+    def add_pending(
+        self,
+        platform_id: str,
+        umo: str,
+        due_at: float,
+        *,
+        kind: str = "at",
+        window_end: float | None = None,
+        repeat_total: int = 1,
+        note: str = "",
+        ts: float | None = None,
+    ) -> int:
+        """挂一个唤醒，返回编号。不定时唤醒用一条记录记多次。"""
+        moment = time.time() if ts is None else float(ts)
+        total = max(1, int(repeat_total))
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "INSERT INTO pending_wakes "
+                "(platform_id, umo, kind, due_at, window_end, repeat_total, "
+                "repeat_done, note, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (
+                    str(platform_id or ""),
+                    str(umo or ""),
+                    str(kind or "at"),
+                    float(due_at),
+                    None if window_end is None else float(window_end),
+                    total,
+                    str(note or ""),
+                    moment,
+                ),
+            )
+            conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    def get_pending(self, pending_id: int) -> PendingWake | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT id, platform_id, umo, kind, due_at, window_end, "
+                "repeat_total, repeat_done, note, created_at "
+                "FROM pending_wakes WHERE id = ?",
+                (int(pending_id),),
+            ).fetchone()
+        return None if row is None else _pending_from_row(row)
+
+    def list_pending(
+        self, *, platform_id: str | None = None, umo: str | None = None
+    ) -> list[PendingWake]:
+        """列出待唤醒，按到点时间从早到晚。"""
+        sql = (
+            "SELECT id, platform_id, umo, kind, due_at, window_end, "
+            "repeat_total, repeat_done, note, created_at FROM pending_wakes "
+            "WHERE 1 = 1"
+        )
+        params: list[str] = []
+        if platform_id is not None:
+            sql += " AND platform_id = ?"
+            params.append(str(platform_id))
+        if umo is not None:
+            sql += " AND umo = ?"
+            params.append(str(umo))
+        sql += " ORDER BY due_at ASC, id ASC"
+        with closing(self._connect()) as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [_pending_from_row(row) for row in rows]
+
+    def count_pending(
+        self, *, platform_id: str | None = None, umo: str | None = None
+    ) -> int:
+        sql = "SELECT COUNT(*) FROM pending_wakes WHERE 1 = 1"
+        params: list[str] = []
+        if platform_id is not None:
+            sql += " AND platform_id = ?"
+            params.append(str(platform_id))
+        if umo is not None:
+            sql += " AND umo = ?"
+            params.append(str(umo))
+        with closing(self._connect()) as conn:
+            return int(conn.execute(sql, params).fetchone()[0])
+
+    def advance_pending(self, pending_id: int, due_at: float) -> bool:
+        """不定时唤醒醒过一次：次数 +1，改到下一次。"""
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "UPDATE pending_wakes "
+                "SET repeat_done = repeat_done + 1, due_at = ? WHERE id = ?",
+                (float(due_at), int(pending_id)),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def delete_pending(self, pending_id: int) -> bool:
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "DELETE FROM pending_wakes WHERE id = ?", (int(pending_id),)
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    # ------------------------------------------------------------ 未读
+
+    def add_unread(
+        self,
+        platform_id: str,
+        umo: str,
+        peer_name: str = "",
+        *,
+        count: int = 1,
+        ts: float | None = None,
+    ) -> None:
+        """记一条未读；同一会话累加条数，``first_at`` 保持最早那条。"""
+        moment = time.time() if ts is None else float(ts)
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO unread "
+                "(platform_id, umo, peer_name, count, first_at, last_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(platform_id, umo) DO UPDATE SET "
+                "count = unread.count + excluded.count, "
+                "last_at = excluded.last_at, "
+                "peer_name = CASE WHEN excluded.peer_name <> '' "
+                "THEN excluded.peer_name ELSE unread.peer_name END",
+                (
+                    str(platform_id or ""),
+                    str(umo or ""),
+                    str(peer_name or ""),
+                    max(1, int(count)),
+                    moment,
+                    moment,
+                ),
+            )
+            conn.commit()
+
+    def list_unread(self, *, platform_id: str | None = None) -> list[UnreadRecord]:
+        """列出有未读的会话，按最早未读时间从早到晚。"""
+        sql = (
+            "SELECT platform_id, umo, peer_name, count, first_at, last_at "
+            "FROM unread WHERE 1 = 1"
+        )
+        params: list[str] = []
+        if platform_id is not None:
+            sql += " AND platform_id = ?"
+            params.append(str(platform_id))
+        sql += " ORDER BY first_at ASC, umo ASC"
+        with closing(self._connect()) as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            UnreadRecord(
+                platform_id=str(row["platform_id"]),
+                umo=str(row["umo"]),
+                peer_name=str(row["peer_name"]),
+                count=int(row["count"]),
+                first_at=float(row["first_at"]),
+                last_at=float(row["last_at"]),
+            )
+            for row in rows
+        ]
+
+    def get_unread(self, platform_id: str, umo: str) -> UnreadRecord | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT platform_id, umo, peer_name, count, first_at, last_at "
+                "FROM unread WHERE platform_id = ? AND umo = ?",
+                (str(platform_id or ""), str(umo or "")),
+            ).fetchone()
+        if row is None:
+            return None
+        return UnreadRecord(
+            platform_id=str(row["platform_id"]),
+            umo=str(row["umo"]),
+            peer_name=str(row["peer_name"]),
+            count=int(row["count"]),
+            first_at=float(row["first_at"]),
+            last_at=float(row["last_at"]),
+        )
+
+    def clear_unread(self, platform_id: str, umo: str) -> int:
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "DELETE FROM unread WHERE platform_id = ? AND umo = ?",
+                (str(platform_id or ""), str(umo or "")),
+            )
+            conn.commit()
+            return cursor.rowcount
 
     # ------------------------------------------------------------ 拉黑
 

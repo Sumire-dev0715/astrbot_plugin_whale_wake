@@ -1,13 +1,17 @@
 """测量脚本与测试用的 AstrBot 4.29.4 最小替身。
 
-只补插件导入与实例化用到的公开接口：Star / StarTools / Context、事件基类
-和 filter 装饰器。装饰器会把注册信息记在函数上，测试据此检查钩子类型与
-优先级。这个模块只在测试和 scripts/prompt_sizes.py 里安装，不参与插件
-运行时的任何逻辑。
+只补插件导入与实例化用到的接口：Star / StarTools / Context、事件基类、
+filter 装饰器、公开的消息组件与平台类型，以及 J0 允许的那一处非公开
+``astrbot.core.utils.session_lock``。装饰器会把注册信息记在函数上，测试
+据此检查钩子类型与优先级；``StarTools.create_message`` / ``create_event``
+只把合成事件记下来，测试自己决定怎么派发。这个模块只在测试和
+``scripts/prompt_sizes.py`` 里安装，不参与插件运行时的任何逻辑。
 """
 
 from __future__ import annotations
 
+import asyncio
+import enum
 import importlib
 import importlib.machinery
 import importlib.util
@@ -139,14 +143,104 @@ def _build_modules() -> None:
         pass
 
     class StarTools:
+        """只实现鲸醒用到的部分：数据目录与合成私聊事件。"""
+
+        created_messages: list = []
+        committed_events: list = []
+
         @staticmethod
         def get_data_dir(plugin_name: str | None = None) -> Path:
             return Path(tempfile.mkdtemp(prefix="whale_wake_test_data_"))
+
+        @classmethod
+        async def create_message(cls, **kwargs):
+            abm = types.SimpleNamespace(**kwargs)
+            cls.created_messages.append(abm)
+            return abm
+
+        @classmethod
+        async def create_event(cls, abm, platform: str = "aiocqhttp", is_wake=True):
+            cls.committed_events.append(
+                types.SimpleNamespace(abm=abm, platform=platform, is_wake=is_wake)
+            )
+
+        @classmethod
+        def reset(cls) -> None:
+            cls.created_messages.clear()
+            cls.committed_events.clear()
 
     star_mod.Star = Star
     star_mod.Context = Context
     star_mod.StarTools = StarTools
     api.star = star_mod
+
+    # astrbot.api.platform：合成事件要用的 MessageMember / MessageType
+    platform_mod = sys.modules.get("astrbot.api.platform")
+    if platform_mod is None:
+        platform_mod = types.ModuleType("astrbot.api.platform")
+        sys.modules["astrbot.api.platform"] = platform_mod
+
+    class MessageMember:
+        def __init__(self, user_id: str, nickname: str | None = None):
+            self.user_id = str(user_id)
+            self.nickname = nickname
+
+    class MessageType(enum.Enum):
+        GROUP_MESSAGE = "GroupMessage"
+        FRIEND_MESSAGE = "FriendMessage"
+        OTHER_MESSAGE = "OtherMessage"
+
+    platform_mod.MessageMember = MessageMember
+    platform_mod.MessageType = MessageType
+    api.platform = platform_mod
+
+    # astrbot.api.message_components：Plain
+    components_mod = sys.modules.get("astrbot.api.message_components")
+    if components_mod is None:
+        components_mod = types.ModuleType("astrbot.api.message_components")
+        sys.modules["astrbot.api.message_components"] = components_mod
+
+    class Plain:
+        def __init__(self, text: str = "", **kwargs):
+            self.text = text
+
+    components_mod.Plain = Plain
+    api.message_components = components_mod
+
+    # J0 允许的唯一一处非公开 import：目标会话锁
+    core_mod = sys.modules.get("astrbot.core")
+    if core_mod is None:
+        core_mod = types.ModuleType("astrbot.core")
+        core_mod.__path__ = []
+        sys.modules["astrbot.core"] = core_mod
+    utils_mod = sys.modules.get("astrbot.core.utils")
+    if utils_mod is None:
+        utils_mod = types.ModuleType("astrbot.core.utils")
+        utils_mod.__path__ = []
+        sys.modules["astrbot.core.utils"] = utils_mod
+    session_lock_mod = sys.modules.get("astrbot.core.utils.session_lock")
+    if session_lock_mod is None:
+        session_lock_mod = types.ModuleType("astrbot.core.utils.session_lock")
+        sys.modules["astrbot.core.utils.session_lock"] = session_lock_mod
+
+    class _LockManager:
+        """按会话给一把 asyncio.Lock，行为和 J0 描述的 session_lock_manager 一致。"""
+
+        def __init__(self):
+            self._locks: dict = {}
+
+        def acquire_lock(self, session_id: str):
+            lock = self._locks.get(session_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._locks[session_id] = lock
+            return lock
+
+    session_lock_mod.session_lock_manager = _LockManager()
+    utils_mod.session_lock = session_lock_mod
+    core_mod.utils = utils_mod
+
+    globals()["StarTools"] = StarTools
 
 
 def install() -> None:

@@ -8,6 +8,7 @@ monkey-patch 生产代码。
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import types
 from pathlib import Path
@@ -23,13 +24,77 @@ store = astrbot_stub.import_core("store")
 skip = astrbot_stub.import_core("skip")
 turn_lock = astrbot_stub.import_core("turn_lock")
 prompts = astrbot_stub.import_core("prompts")
+star_tools = astrbot_stub.StarTools
+
+
+class FakeConversation:
+    """会话管理器返回的对话：history 用 JSON 字符串，与 AstrBot 一致。"""
+
+    def __init__(self, cid: str, history: list[dict]):
+        self.cid = cid
+        self.history = json.dumps(history, ensure_ascii=False)
+
+
+class FakeConversationManager:
+    """只实现鲸醒补历史用到的四个方法。"""
+
+    def __init__(self):
+        self._current: dict[str, str] = {}
+        self._histories: dict[str, list[dict]] = {}
+        self._counter = 0
+
+    async def get_curr_conversation_id(self, umo: str) -> str | None:
+        return self._current.get(umo)
+
+    async def new_conversation(
+        self,
+        umo: str,
+        platform_id: str | None = None,
+        content: list[dict] | None = None,
+        title: str | None = None,
+        persona_id: str | None = None,
+    ) -> str:
+        self._counter += 1
+        cid = f"conv-{self._counter}"
+        self._current[umo] = cid
+        self._histories[cid] = list(content or [])
+        return cid
+
+    async def get_conversation(self, umo: str, cid: str):
+        if cid not in self._histories:
+            return None
+        return FakeConversation(cid, self._histories[cid])
+
+    async def update_conversation(
+        self,
+        umo: str,
+        conversation_id: str | None = None,
+        history: list[dict] | None = None,
+        **kwargs,
+    ) -> None:
+        cid = conversation_id or self._current.get(umo)
+        if cid is not None and history is not None:
+            self._histories[cid] = list(history)
+
+    def history(self, umo: str) -> list[dict]:
+        cid = self._current.get(umo)
+        return list(self._histories.get(cid, [])) if cid else []
 
 
 class FakeContext:
-    """只提供插件读 AstrBot 全局配置用的 get_config。"""
+    """插件读 AstrBot 全局配置、补会话历史用的最小上下文。"""
 
-    def __init__(self, config: dict | None = None):
+    def __init__(
+        self,
+        config: dict | None = None,
+        conversation_manager: FakeConversationManager | None = None,
+    ):
         self._config = config or {}
+        self.conversation_manager = (
+            conversation_manager
+            if conversation_manager is not None
+            else FakeConversationManager()
+        )
 
     def get_config(self, umo: str | None = None):
         return self._config
@@ -53,14 +118,17 @@ class FakeEvent:
         admin: bool = False,
         name: str = "测试用户",
         message_id: str = "1001",
+        message_str: str = "",
         group_id: str = "9",
         platform_name: str = "aiocqhttp",
+        self_id: str = "10000",
     ):
         self._platform_id = platform_id
         self._sender_id = sender_id
         self._name = name
         self._private = private
         self._platform_name = platform_name
+        self._self_id = self_id
         # AstrBot 事件上的 role 由 admins_id 算；门卫不看它，管理员也一样拦
         self.role = "admin" if admin else "member"
         self.unified_msg_origin = umo or (
@@ -68,6 +136,7 @@ class FakeEvent:
             if private
             else f"{platform_id}:GroupMessage:{group_id}"
         )
+        self.message_str = message_str
         self.message_obj = FakeMessageObj(message_id)
         self._extras: dict = {}
         self._stopped = False
@@ -85,8 +154,17 @@ class FakeEvent:
     def get_sender_name(self):
         return self._name
 
+    def get_self_id(self):
+        return self._self_id
+
+    def get_message_str(self):
+        return self.message_str
+
     def is_private_chat(self):
         return self._private
+
+    def is_admin(self):
+        return self.role == "admin"
 
     def get_message_type(self):
         return "private" if self._private else "group"
@@ -107,6 +185,19 @@ class FakeEvent:
 
     async def send(self, chain):
         self.sent.append(chain)
+
+
+class FakeClock:
+    """可控时钟；测试直接改 value 或调 advance。"""
+
+    def __init__(self, value: float = 1_000_000.0):
+        self.value = float(value)
+
+    def __call__(self) -> float:
+        return self.value
+
+    def advance(self, seconds: float) -> None:
+        self.value += float(seconds)
 
 
 class StubPart:

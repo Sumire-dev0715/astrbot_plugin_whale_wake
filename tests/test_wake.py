@@ -1,0 +1,357 @@
+"""自我唤醒（PLAN 3.13.6 R5.5、R5.6）：约唤醒、取消、上限、重启恢复与合成事件。"""
+
+from __future__ import annotations
+
+import logging
+import time
+
+from scripts.astrbot_stub import Filter
+from support import (
+    FakeClock,
+    FakeContext,
+    FakeEvent,
+    FakeRequest,
+    PluginClass,
+    make_plugin,
+    main,
+    prompts,
+    run,
+    star_tools,
+)
+
+
+def _use_clock(plugin, clock: FakeClock) -> None:
+    plugin.wake_runtime.clock = clock
+
+
+def test_synthetic_round_goes_through_llm_request_and_is_distinguishable(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.gate_blocked(FakeEvent(sender_id="123", name="小林", message_str="在吗")))
+    star_tools.reset()
+
+    run(plugin.wake_runtime.tick())  # 没到 until，不会醒
+    assert star_tools.committed_events == []
+    run(plugin.wake_runtime.wake("测试醒来"))
+
+    record = star_tools.committed_events[0]
+    abm = record.abm
+    assert record.platform == "Bot-A"
+    assert record.is_wake is True
+    assert abm.message_id.startswith(main.WAKE_MESSAGE_PREFIX)
+    assert abm.sender.user_id == "123"
+    assert abm.session_id == "123"  # aiocqhttp 私聊按它投递
+    assert abm.message_str.startswith("（系统提醒）")
+    assert abm.self_id == "10000"  # 从真实消息里记下的机器人 self_id
+
+    synthetic = FakeEvent(
+        platform_id="Bot-A",
+        sender_id="123",
+        umo="Bot-A:FriendMessage:123",
+        message_id=abm.message_id,
+        message_str=abm.message_str,
+    )
+    real = FakeEvent(platform_id="Bot-A", sender_id="123", message_id="1001")
+    assert plugin._is_own_wake(synthetic) is True
+    assert plugin._is_own_wake(real) is False
+
+    # 按管道的顺序走一遍：门卫先放行，on_llm_request 再注入鲸醒说明
+    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    run(plugin.gate_blocked(synthetic))
+    assert synthetic.is_stopped() is False  # 自己投的唤醒不算对方消息
+    request = FakeRequest("你是小林")
+    run(plugin.inject_private_guidance(synthetic, request))
+    assert prompts.guidance() in request.system_prompt
+
+
+def test_wake_later_fires_at_the_due_time(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+
+    reply = run(plugin.wake_later(event, minutes=5, note="看看他"))
+
+    assert "编号" in reply
+    pending = plugin.store.list_pending()
+    assert len(pending) == 1
+    assert pending[0].due_at == 1_000_300
+    assert pending[0].note == "看看他"
+    assert pending[0].umo == event.unified_msg_origin
+    star_tools.reset()
+
+    clock.value = 1_000_299
+    run(plugin.wake_runtime.tick())
+    assert star_tools.committed_events == []
+
+    clock.value = 1_000_300
+    run(plugin.wake_runtime.tick())
+
+    assert plugin.store.list_pending() == []
+    assert len(star_tools.committed_events) == 1
+    assert star_tools.committed_events[0].abm.message_str == "（系统提醒）你约过的：看看他"
+    woken = [
+        record
+        for record in plugin.store.query_actions()
+        if record.action == "woken"
+    ]
+    assert len(woken) == 1
+    assert woken[0].reason == "约好的唤醒"
+
+
+def test_wake_later_accepts_absolute_time(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _use_clock(plugin, FakeClock(1_000_000))
+    event = FakeEvent(sender_id="123")
+    due = time.mktime(time.strptime("2030-01-01 08:00:00", "%Y-%m-%d %H:%M:%S"))
+
+    reply = run(
+        plugin.wake_later(
+            event, at="2030-01-01 08:00:00", note="新年"
+        )
+    )
+
+    assert "编号" in reply
+    assert plugin.store.list_pending()[0].due_at == due
+
+
+def test_wake_later_rejects_past_and_ambiguous_times(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _use_clock(plugin, FakeClock(1_000_000))
+    event = FakeEvent()
+
+    assert "大于 0" in run(plugin.wake_later(event, minutes=-1))
+    assert "给 at" in run(plugin.wake_later(event, minutes=0))
+    assert "只能给一个" in run(plugin.wake_later(event, minutes=5, at="2026-11-28"))
+    assert "只能给一种" in run(
+        plugin.wake_later(event, minutes=5, window_minutes=10)
+    )
+    assert "给 at" in run(plugin.wake_later(event))
+    assert plugin.store.list_pending() == []
+
+
+def test_wake_cancel_removes_pending(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+    run(plugin.wake_later(event, minutes=5, note="叫他"))
+    pending_id = plugin.store.list_pending()[0].id
+    star_tools.reset()
+
+    reply = run(plugin.wake_cancel(event, pending_id))
+
+    assert "已取消" in reply
+    assert plugin.store.list_pending() == []
+    clock.value = 1_000_300
+    run(plugin.wake_runtime.tick())
+    assert star_tools.committed_events == []
+    records = plugin.store.query_actions()
+    assert [record.action for record in records] == ["wake_cancel", "wake_later"]
+    assert records[0].target == str(pending_id)
+
+    assert "没有这个唤醒" in run(plugin.wake_cancel(event, pending_id))
+    assert "编号不对" in run(plugin.wake_cancel(event, "abc"))
+
+
+def test_each_session_caps_at_three_pending(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _use_clock(plugin, FakeClock(1_000_000))
+    first = FakeEvent(sender_id="123", name="甲")
+    for minutes in (10, 20, 30):
+        assert "编号" in run(plugin.wake_later(first, minutes=minutes))
+
+    rejected = run(plugin.wake_later(first, minutes=40))
+
+    assert "3 个" in rejected
+    assert plugin.store.count_pending(umo=first.unified_msg_origin) == 3
+    # 别的会话还能约
+    other = FakeEvent(sender_id="456", name="乙")
+    assert "编号" in run(plugin.wake_later(other, minutes=10))
+
+
+def test_global_caps_at_ten_pending(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _use_clock(plugin, FakeClock(1_000_000))
+    people = ["1", "2", "3"]
+    for sender_id in people:
+        event = FakeEvent(sender_id=sender_id)
+        for minutes in (10, 20, 30):
+            assert "编号" in run(plugin.wake_later(event, minutes=minutes))
+    fourth = FakeEvent(sender_id="4")
+    assert "编号" in run(plugin.wake_later(fourth, minutes=10))
+    assert plugin.store.count_pending() == 10
+
+    rejected = run(plugin.wake_later(fourth, minutes=20))
+
+    assert "10 个" in rejected
+    assert plugin.store.count_pending() == 10
+
+
+def test_irregular_wake_limits_and_repeats(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _use_clock(plugin, FakeClock(1_000_000))
+    event = FakeEvent(sender_id="123")
+
+    assert "最多 5 次" in run(
+        plugin.wake_later(event, window_minutes=10, times=6)
+    )
+    assert "24 小时" in run(
+        plugin.wake_later(event, window_minutes=24 * 60 + 1, times=2)
+    )
+    assert "同时给 window_minutes" in run(plugin.wake_later(event, times=2))
+    assert plugin.store.list_pending() == []
+
+    # 让随机时刻都落在区间起点，便于确定性地数次数
+    plugin.wake_runtime.rand = lambda low, high: low
+    reply = run(plugin.wake_later(event, window_minutes=60, times=3, note="随机醒"))
+    assert "随机醒 3 次" in reply
+    pending = plugin.store.list_pending()
+    assert len(pending) == 1  # 一条记录记多次，不占三个名额
+    assert pending[0].repeat_total == 3
+    assert pending[0].window_end == 1_003_600
+    assert pending[0].due_at == 1_000_000
+    for _ in range(3):
+        run(plugin.wake_runtime.tick())
+    assert plugin.store.list_pending() == []
+    assert len(star_tools.committed_events) == 3
+    assert all(
+        "你约过的：随机醒" in item.abm.message_str
+        for item in star_tools.committed_events
+    )
+
+
+def test_reply_does_not_cancel_pending_wake(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123")
+    run(plugin.wake_later(event, minutes=10))
+
+    other = FakeEvent(sender_id="123", message_str="我先回一句")
+    run(plugin.gate_blocked(other))
+
+    assert other.is_stopped() is False
+    assert plugin.store.count_pending() == 1
+
+
+def test_scheduled_wake_wakes_sleeping_and_mentions_unread(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+    run(plugin.wake_later(event, minutes=5, note="起来看看"))
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.gate_blocked(FakeEvent(sender_id="123", name="小林", message_str="在吗")))
+    star_tools.reset()
+
+    clock.value = 1_000_300
+    run(plugin.wake_runtime.tick())
+
+    assert plugin.wake_runtime.is_sleeping() is False
+    texts = [item.abm.message_str for item in star_tools.committed_events]
+    assert len(texts) == 2
+    assert "你刚醒，这里有 1 条未读" in texts[0]  # 先提未读
+    assert "你约过的：起来看看" in texts[1]
+    assert plugin.store.list_unread() == []
+
+
+def test_restart_restores_pending_and_fires_missed_once(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+    run(plugin.wake_later(event, minutes=5, note="起床"))
+    pending_id = plugin.store.list_pending()[0].id
+
+    restarted = make_plugin(tmp_path)
+    restarted.wake_runtime.clock = FakeClock(1_000_900)
+    star_tools.reset()
+
+    async def scenario():
+        await restarted.wake_runtime.start()
+        await restarted.wake_runtime.stop()
+
+    run(scenario())
+
+    assert restarted.store.list_pending() == []
+    assert len(star_tools.committed_events) == 1
+    assert star_tools.committed_events[0].abm.message_str == (
+        "（系统提醒）你约过的：起床"
+    )
+    woken = [
+        record
+        for record in restarted.store.query_actions()
+        if record.action == "woken"
+    ]
+    assert len(woken) == 1
+    assert "错过" in woken[0].reason
+    assert woken[0].umo == event.unified_msg_origin
+    assert pending_id == 1
+
+    # 只补一次；之后再 tick 不会重复发
+    run(restarted.wake_runtime.tick())
+    assert len(star_tools.committed_events) == 1
+
+
+def test_wake_command_name_is_configurable(tmp_path):
+    plugin = make_plugin(tmp_path, wake={"wake_command": "/叫醒"})
+
+    filters = PluginClass.admin_wake.__astrbot_filters__
+    permissions = [item for item in filters if item["kind"] == "permission_type"]
+    assert len(permissions) == 1
+    assert permissions[0]["args"] == (Filter.PermissionType.ADMIN,)
+    assert permissions[0]["kwargs"].get("raise_error") is False
+
+    assert plugin._is_wake_command(FakeEvent(message_str="叫醒")) is True
+    assert plugin._is_wake_command(FakeEvent(message_str="wake")) is False
+
+    # 配置的名字真的能叫醒她
+    _use_clock(plugin, FakeClock(1_000_000))
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    admin = FakeEvent(sender_id="999", admin=True, message_str="叫醒")
+    run(plugin.admin_wake(admin))
+    assert admin.is_stopped() is True
+    assert plugin.wake_runtime.is_sleeping() is False
+
+    default = make_plugin(tmp_path / "default")
+    assert default._is_wake_command(FakeEvent(message_str="wake")) is True
+    assert default._is_wake_command(FakeEvent(message_str="叫醒")) is False
+
+
+def test_wake_later_docstring_covers_both_modes():
+    doc = PluginClass.wake_later.__doc__ or ""
+    assert "window_minutes" in doc
+    assert "wake_cancel" in doc
+    assert "times" in doc
+
+
+def test_load_warns_when_private_wake_premise_is_broken(tmp_path, caplog):
+    """J0：私聊要求唤醒前缀或白名单时，合成唤醒事件会被静默丢掉。"""
+    plugin = make_plugin(tmp_path)
+    plugin.context = FakeContext(
+        {
+            "platform_settings": {
+                "friend_message_needs_wake_prefix": True,
+                "id_whitelist": ["Bot-A:FriendMessage:123"],
+            }
+        }
+    )
+    caplog.set_level(logging.WARNING)
+
+    plugin._check_wake_environment()
+
+    assert "friend_message_needs_wake_prefix" in caplog.text
+    assert "白名单" in caplog.text
+
+
+def test_runtime_stop_is_idempotent(tmp_path):
+    plugin = make_plugin(tmp_path)
+
+    async def scenario():
+        await plugin.wake_runtime.stop()
+        await plugin.wake_runtime.stop()
+
+    run(scenario())

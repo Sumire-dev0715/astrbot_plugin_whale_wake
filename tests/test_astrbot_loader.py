@@ -1,8 +1,8 @@
-"""用 AstrBot 4.29.4 的真实加载路径验证插件能实例化、注册 4 个工具。
+"""用 AstrBot 4.29.4 的真实加载路径验证插件能实例化、注册 7 个工具。
 
 仓库测试里的 ``__astrbot_llm_tool__`` 只是桩上的类属性；这里在
 ``--network none`` 的临时容器里导入插件并实例化，读取 AstrBot 自己的
-``provider.register.llm_tools``，确认注册的正好是 4 个鲸醒工具，并且
+``provider.register.llm_tools``，确认注册的正好是 7 个鲸醒工具，并且
 加载完成时打了「[whale_wake] 已加载」。环境里没有 docker 或镜像时跳过。
 """
 
@@ -221,8 +221,17 @@ print(
 )
 """
 
-EXPECTED = ["wake_block", "wake_log", "wake_skip", "wake_unblock"]
+EXPECTED = [
+    "wake_block",
+    "wake_cancel",
+    "wake_later",
+    "wake_log",
+    "wake_skip",
+    "wake_sleep",
+    "wake_unblock",
+]
 EXPECTED_HOOKS = [
+    "admin_wake",
     "gate_blocked",
     "inject_private_guidance",
     "queue_private_turn",
@@ -230,8 +239,11 @@ EXPECTED_HOOKS = [
     "remember_turn_start",
     "rewrite_skip_turn",
     "wake_block",
+    "wake_cancel",
+    "wake_later",
     "wake_log",
     "wake_skip",
+    "wake_sleep",
     "wake_unblock",
 ]
 
@@ -254,7 +266,7 @@ def _docker_ready() -> bool:
 @pytest.mark.skipif(
     not _docker_ready(), reason="需要 docker 与 astrbot:4.29.4-dev 镜像"
 )
-def test_astrbot_loads_plugin_and_registers_four_tools():
+def test_astrbot_loads_plugin_and_registers_seven_tools():
     completed = subprocess.run(
         [
             "docker",

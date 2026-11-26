@@ -20,6 +20,9 @@ def test_collect_sizes_has_required_fields():
         "wake_block",
         "wake_unblock",
         "wake_log",
+        "wake_sleep",
+        "wake_later",
+        "wake_cancel",
     }
     assert sizes["guidance"] == len(prompts.guidance()) > 0
     assert sizes["tool_total"] == sum(

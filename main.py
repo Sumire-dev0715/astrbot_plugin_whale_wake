@@ -1,10 +1,11 @@
-"""鲸醒 —— 私聊里的门卫、不回、拉黑、全局排队与行动记录。
+"""鲸醒 —— 私聊里的门卫、不回、睡眠、唤醒、拉黑、全局排队与行动记录。
 
 分层约定（照鲸群记忆的结构）：
-    main.py          —— 平台适配层：钩子、LLM 工具、配置检查
+    main.py          —— 平台适配层：钩子、LLM 工具、配置检查、合成唤醒事件
     core/store.py    —— SQLite 状态库：行动记录、待唤醒、未读、拉黑、连发计数
     core/turn_lock.py—— 同一个机器人的私聊回合全局排队
     core/skip.py     —— 「不回」对历史与本轮行为的改写
+    core/wake.py     —— 睡眠、未读、约唤醒、上限与定时（纯逻辑）
     core/prompts.py  —— 给聊天模型的固定说明
 
 挂点按 ROUND7-J0-VERIFY.md 的结论，并按审查修了几处：
@@ -16,25 +17,35 @@
 - 不回走 ``agent_stop_requested`` + ``on_agent_begin`` / ``on_agent_done``；
 - 全局排队在 ``on_waiting_llm_request`` 拿锁，watcher 等本事件的 pipeline
   task 结束兜底；agent 跑完且消息发出后提前放锁，避免空 mention 的 60 秒
-  会话等待白占全局锁。
+  会话等待白占全局锁；
+- 唤醒走 ``StarTools.create_message`` + ``create_event``（J0 问题 2）：
+  合成一个 ``message_id`` 以 ``whale-wake:`` 开头的私聊事件，正文写成
+  「系统提醒」口吻，``sender`` 填目标 QQ。这样它会走完整管道，插件自己的
+  ``on_llm_request``、会话锁、历史与分段发送都照常生效；
+- 睡着时收到的私聊在门卫里补进目标会话历史并记未读，补历史时按 J0 问题 4
+  拿目标会话锁（``core/session_lock.py`` 包了唯一一处非公开 import）。
 
-这一版只做门卫、拉黑、不回、全局排队与行动记录。睡眠、唤醒、发给别的
-私聊和管理页是后面两项，状态库已经为它们留好表；群聊与 cron 事件一律
-放行，不记账。
+群聊与 cron 事件一律放行，不记账。发给别的私聊和管理页是后面一项。
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
+import uuid
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import Plain
+from astrbot.api.platform import MessageMember, MessageType
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 
 from .core import prompts
 from .core import skip as skip_runtime
+from .core.session_lock import acquire_lock
 from .core.store import (
     ACTION_BLOCK,
     ACTION_SKIP,
@@ -46,11 +57,14 @@ from .core.store import (
     parse_time,
 )
 from .core.turn_lock import DEFAULT_LEASE, DEFAULT_WAIT_TIMEOUT, GlobalTurnLock
+from .core.wake import WakeRound, WakeRuntime
 
 PLUGIN_NAME = "astrbot_plugin_whale_wake"
 LOG_PREFIX = "[whale_wake] "
-# 配置页把两项排队设置收在「鲸醒」分组下；读配置时也认顶层同名键
+# 配置页把排队与唤醒设置收在「鲸醒」分组下；读配置时也认顶层同名键
 CONFIG_GROUP = "wake"
+# 管理员叫醒她的指令，可配置；默认 /wake
+DEFAULT_WAKE_COMMAND = "/wake"
 # 门卫识别自己投的唤醒事件（J0：真实 aiocqhttp 的 message_id 是数字）
 WAKE_MESSAGE_PREFIX = "whale-wake:"
 # 门卫要比 AstrBot 内置的空 mention 处理器（maxsize - 1）更早
@@ -66,10 +80,18 @@ class WhaleWakePlugin(Star):
         self._init_state(Path(StarTools.get_data_dir(PLUGIN_NAME)))
         self._check_astrbot_switches()
         self._check_astrbot_runner()
+        self._check_wake_environment()
+        # 插件在事件循环里加载时启动定时任务；同步环境（测试）里留到调用方
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self._wake_start_task = loop.create_task(self.wake_runtime.start())
         logger.info(LOG_PREFIX + f"已加载：数据目录 {self.data_dir}")
 
     def _init_state(self, data_dir: Path) -> None:
-        """建状态库与全局排队锁；测试绕过 __init__ 时直接调用。"""
+        """建状态库、全局排队锁与唤醒运行时；测试绕过 __init__ 时直接调用。"""
         self.data_dir = Path(data_dir)
         self.store = StateStore(self.data_dir / "whale_wake.sqlite3")
         self.store.init()
@@ -77,9 +99,17 @@ class WhaleWakePlugin(Star):
             wait_timeout=self._number("global_wait_timeout", DEFAULT_WAIT_TIMEOUT),
             lease=self._number("global_lease", DEFAULT_LEASE),
         )
+        self.wake_runtime = WakeRuntime(self.store, self._commit_wake_round)
+        self._wake_start_task: asyncio.Task | None = None
 
     async def terminate(self):
-        """卸载/重载时强制放掉旧锁并收掉 watcher，别让等待者永远卡住。"""
+        """卸载/重载时收掉定时任务、强制放掉旧锁，别让等待者永远卡住。"""
+        start_task = self._wake_start_task
+        self._wake_start_task = None
+        if start_task is not None and not start_task.done():
+            start_task.cancel()
+            await asyncio.gather(start_task, return_exceptions=True)
+        await self.wake_runtime.stop()
         await self.turn_lock.close()
 
     # ============================================================ 配置
@@ -139,6 +169,27 @@ class WhaleWakePlugin(Star):
                 "wake_skip 在那个平台上无法保证这轮完全静默。"
             )
 
+    def _check_wake_environment(self) -> None:
+        """J0 的两个前提：私聊不要求唤醒前缀，目标在访问白名单里。
+
+        插件没法在加载时知道所有目标会话，只能在配置不利时提醒一句。
+        """
+        settings = self._astrbot_config().get("platform_settings")
+        settings = settings if isinstance(settings, dict) else {}
+        if settings.get("friend_message_needs_wake_prefix"):
+            logger.warning(
+                LOG_PREFIX
+                + "AstrBot 的 platform_settings.friend_message_needs_wake_prefix 开着："
+                "合成唤醒事件会被静默丢掉，睡眠/唤醒不会生效。"
+            )
+        whitelist = settings.get("id_whitelist")
+        if isinstance(whitelist, list) and whitelist:
+            logger.warning(
+                LOG_PREFIX
+                + "AstrBot 的私聊访问白名单开着：确认要唤醒的会话 umo 都在名单里，"
+                "否则合成唤醒事件会被静默丢掉。"
+            )
+
     def _check_astrbot_runner(self) -> None:
         """第三方 runner 没有 on_waiting_llm_request，全局排队不会生效。"""
         runner = self._astrbot_config().get("agent_runner")
@@ -157,7 +208,7 @@ class WhaleWakePlugin(Star):
         filter.EventMessageType.PRIVATE_MESSAGE, priority=GATE_PRIORITY
     )
     async def gate_blocked(self, event: AstrMessageEvent):
-        """门卫：被拉黑的人发来的私聊整条停下，指令也一样。
+        """门卫：被拉黑的人整条停下；睡着时收到的私聊补历史、记未读。
 
         优先级必须高于 AstrBot 内置的空 mention 处理器（maxsize - 1）和
         指令（默认 0）：只发一个 ``/`` 时，空 mention 处理器会先 yield 一个
@@ -165,11 +216,15 @@ class WhaleWakePlugin(Star):
         普通消息、普通指令、管理员指令都靠 ``stop_event()`` 拦下，不唤醒、
         不写历史；群聊与 cron 事件不在处理范围。只有她自己用 wake_unblock
         或以后的管理页解封入口能解除。
+
+        睡着时，真实私聊不叫醒她：补进各自会话的历史并记成未读。管理员
+        发的唤醒指令例外，放行给 :meth:`admin_wake`；被拉黑的人仍然先被拦下。
         """
         if not self._is_private_user_event(event):
             return
         if self._is_own_wake(event):
             return
+        self._remember_self_id(event)
         try:
             blocked = self.store.is_blocked(
                 event.get_platform_id(), event.get_sender_id()
@@ -178,6 +233,44 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + "读取黑名单失败，这条消息按未拉黑处理")
             return
         if blocked:
+            event.stop_event()
+            return
+        if not self.wake_runtime.is_sleeping():
+            return
+        if self._is_admin(event) and self._is_wake_command(event):
+            # 唤醒指令要留给 admin_wake，不能被当成未读吞掉
+            return
+        await self._backfill_sleeping_message(event)
+        event.stop_event()
+
+    @filter.permission_type(filter.PermissionType.ADMIN, raise_error=False)
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
+    async def admin_wake(self, event: AstrMessageEvent):
+        """管理员发唤醒指令时叫醒她，再按未读逐个会话发起一轮。
+
+        指令名字在插件配置的 ``wake_command`` 里改，默认 ``/wake``。
+        ``permission_type(ADMIN, raise_error=False)`` 让非管理员的同名消息
+        被静默跳过（J0 关于 ``WakingCheckStage`` 权限回执的结论）。
+        AstrBot 的指令在模块导入时注册，那时还读不到插件配置，所以这里用
+        一个私聊监听器匹配配置里的名字；权限过滤与指令一致。
+        """
+        if not self._is_private_user_event(event):
+            return
+        if not self._is_wake_command(event):
+            return
+        if not self._is_admin(event):
+            return
+        try:
+            await self.wake_runtime.wake(
+                "管理员唤醒",
+                platform_id=event.get_platform_id(),
+                umo=event.unified_msg_origin,
+                peer_name=event.get_sender_name() or "",
+            )
+        except Exception:  # noqa: BLE001 - 状态库出错也得把指令停下来
+            logger.warning(LOG_PREFIX + "管理员唤醒失败")
+        finally:
+            # 指令消息不再进模型，免得模型回一句「wake」
             event.stop_event()
 
     @staticmethod
@@ -189,7 +282,10 @@ class WhaleWakePlugin(Star):
 
     @staticmethod
     def _is_private_user_event(event: AstrMessageEvent) -> bool:
-        """只处理真实用户发来的私聊；cron 合成事件虽然也算私聊，但一律放行。"""
+        """鲸醒处理的私聊；cron 合成事件虽然也算私聊，但一律放行。
+
+        自己投的唤醒事件也是私聊，照常走这里（门卫另有 ``_is_own_wake``）。
+        """
         if not event.is_private_chat():
             return False
         return str(event.get_platform_name()) != CRON_PLATFORM
@@ -405,7 +501,210 @@ class WhaleWakePlugin(Star):
             return "这段时间没有行动记录。"
         return "\n".join(format_action(record) for record in records)
 
+    @filter.llm_tool(name="wake_sleep")
+    async def wake_sleep(self, event: AstrMessageEvent, until: str = "") -> str:
+        """睡一会儿：睡着后收到的私聊只补进历史、记成未读，不叫醒你。
+        可以给 until（如 2026-11-28 08:00）；不给就等叫醒。
+        睡前可以写日记、更新 self.md。
+
+        Args:
+            until(string): 醒来的时间，留空表示等叫醒
+        """
+        if not self._is_private_user_event(event):
+            return OUT_OF_SCOPE
+        try:
+            until_ts = parse_time(until) if str(until or "").strip() else None
+        except ValueError as exc:
+            return str(exc)
+        try:
+            return self.wake_runtime.sleep(
+                until_ts,
+                platform_id=event.get_platform_id(),
+                umo=event.unified_msg_origin,
+                peer_name=event.get_sender_name() or "",
+            )
+        except Exception:  # noqa: BLE001 - 状态库出错时给模型一条可重试的回执
+            logger.warning(LOG_PREFIX + "写入睡眠状态失败")
+            return "睡眠状态暂时写不进去，等会儿再试。"
+
+    @filter.llm_tool(name="wake_later")
+    async def wake_later(
+        self,
+        event: AstrMessageEvent,
+        at: str = "",
+        minutes: int = 0,
+        note: str = "",
+        window_minutes: int = 0,
+        times: int = 1,
+    ) -> str:
+        """约一次唤醒，到点在原会话发起一轮，并告诉你 note；返回编号，用 wake_cancel 取消。
+        也可以给 window_minutes 和 times，在接下来这段时间里随机醒几次。
+
+        Args:
+            at(string): 时间点，如 2026-11-28 08:00
+            minutes(int): 或者多少分钟后
+            note(string): 醒来时告诉你的一句话
+            window_minutes(int): 不定时唤醒的区间（分钟），最多 1440
+            times(int): 不定时醒几次，最多 5
+        """
+        if not self._is_private_user_event(event):
+            return OUT_OF_SCOPE
+        try:
+            _pending_id, reply = self.wake_runtime.schedule(
+                platform_id=event.get_platform_id(),
+                umo=event.unified_msg_origin,
+                peer_name=event.get_sender_name() or "",
+                at=at,
+                minutes=minutes,
+                note=note,
+                window_minutes=window_minutes,
+                times=times,
+            )
+        except Exception:  # noqa: BLE001 - 状态库出错时给模型一条可重试的回执
+            logger.warning(LOG_PREFIX + "约唤醒失败")
+            return "唤醒暂时约不上，等会儿再试。"
+        return reply
+
+    @filter.llm_tool(name="wake_cancel")
+    async def wake_cancel(self, event: AstrMessageEvent, id: int = 0) -> str:
+        """取消一个约好的唤醒。
+
+        Args:
+            id(int): wake_later 返回的编号
+        """
+        if not self._is_private_user_event(event):
+            return OUT_OF_SCOPE
+        try:
+            return self.wake_runtime.cancel(
+                id, platform_id=event.get_platform_id()
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(LOG_PREFIX + "取消唤醒失败")
+            return "暂时取消不了，等会儿再试。"
+
     # ============================================================ 内部
+
+    async def _commit_wake_round(self, wake_round: WakeRound) -> bool:
+        """把一轮唤醒合成成私聊事件投进 AstrBot 的队列（J0 问题 2）。
+
+        ``message_id`` 用 ``whale-wake:`` 前缀，门卫据此认出是自己的事件；
+        ``sender`` 必须是目标 QQ——aiocqhttp 私聊的投递地址就取它（J0）。
+        """
+        session_id = str(wake_round.sender_id or "").strip()
+        if not session_id:
+            session_id = str(wake_round.umo or "").rsplit(":", 1)[-1]
+        if not session_id:
+            logger.warning(LOG_PREFIX + "唤醒会话没有对方 QQ，跳过")
+            return False
+        abm = await StarTools.create_message(
+            type=MessageType.FRIEND_MESSAGE.value,
+            self_id=self._self_id_for(wake_round.platform_id),
+            session_id=session_id,
+            sender=MessageMember(
+                user_id=session_id,
+                nickname=wake_round.peer_name or None,
+            ),
+            message=[Plain(text=wake_round.text)],
+            message_str=wake_round.text,
+            message_id=WAKE_MESSAGE_PREFIX + uuid.uuid4().hex,
+        )
+        await StarTools.create_event(
+            abm, platform=wake_round.platform_id, is_wake=True
+        )
+        return True
+
+    async def _backfill_sleeping_message(self, event: AstrMessageEvent) -> None:
+        """睡着时的一条私聊：补进目标会话历史（J0 问题 4 的拿锁方式）。"""
+        platform_id = event.get_platform_id()
+        umo = event.unified_msg_origin
+        peer_name = event.get_sender_name() or ""
+        try:
+            self.wake_runtime.mark_unread(platform_id, umo, peer_name)
+        except Exception:  # noqa: BLE001 - 记不上未读也要把消息停住
+            logger.warning(LOG_PREFIX + "记录未读失败")
+        text = str(event.get_message_str() or "").strip()
+        if not text:
+            return
+        manager = getattr(self.context, "conversation_manager", None)
+        if manager is None:
+            logger.warning(LOG_PREFIX + "拿不到会话管理器，睡着时的消息没能补进历史")
+            return
+        try:
+            async with acquire_lock(umo):
+                conversation_id = await manager.get_curr_conversation_id(umo)
+                if not conversation_id:
+                    conversation_id = await manager.new_conversation(
+                        umo, platform_id=platform_id
+                    )
+                conversation = await manager.get_conversation(
+                    umo, conversation_id
+                )
+                if conversation is None:
+                    return
+                history = json.loads(conversation.history or "[]")
+                if not isinstance(history, list):
+                    history = []
+                history.append(
+                    {"role": "user", "content": [{"type": "text", "text": text}]}
+                )
+                await manager.update_conversation(
+                    umo, conversation_id, history=history
+                )
+        except Exception:  # noqa: BLE001 - 补历史失败不能把消息放出去
+            logger.warning(LOG_PREFIX + "睡着时的消息没能补进历史")
+
+    def _remember_self_id(self, event: AstrMessageEvent) -> None:
+        """记下每个机器人的 self_id，合成事件要填。"""
+        getter = getattr(event, "get_self_id", None)
+        if not callable(getter):
+            return
+        try:
+            self_id = str(getter() or "")
+            if not self_id:
+                return
+            key = f"self_id:{event.get_platform_id()}"
+            if self.store.get_meta(key) != self_id:
+                self.store.set_meta(key, self_id)
+        except Exception:  # noqa: BLE001 - 记不下来也不影响这一轮
+            return
+
+    def _self_id_for(self, platform_id: str) -> str:
+        try:
+            return self.store.get_meta(f"self_id:{platform_id}")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _is_admin(self, event: AstrMessageEvent) -> bool:
+        """AstrBot 在 WakingCheckStage 里按 admins_id 算出 role。"""
+        checker = getattr(event, "is_admin", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:  # noqa: BLE001 - 退回看 role
+                pass
+        return str(getattr(event, "role", "") or "") == "admin"
+
+    def _is_wake_command(self, event: AstrMessageEvent) -> bool:
+        """这条消息是不是配置里的唤醒指令（WakingCheckStage 已去掉前缀）。"""
+        text = str(event.get_message_str() or "").strip()
+        return bool(text) and text in self._wake_command_names()
+
+    def _wake_command_names(self) -> set[str]:
+        configured = str(self._cfg("wake_command", DEFAULT_WAKE_COMMAND))
+        configured = configured.strip() or DEFAULT_WAKE_COMMAND
+        names = {configured}
+        prefixes = self._astrbot_config().get("wake_prefix")
+        if not isinstance(prefixes, list):
+            prefixes = ["/"]
+        for prefix in prefixes:
+            prefix = str(prefix or "")
+            if prefix and configured.startswith(prefix) and len(configured) > len(
+                prefix
+            ):
+                names.add(configured[len(prefix) :].strip())
+            if prefix and not configured.startswith(prefix):
+                names.add((prefix + configured).strip())
+        return {name for name in names if name}
 
     def _record(
         self,

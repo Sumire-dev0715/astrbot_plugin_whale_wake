@@ -216,7 +216,11 @@ def test_cron_events_are_not_handled_or_recorded(tmp_path):
     assert "cron" in run(plugin.wake_block(cron, "123", "x"))
     assert "cron" in run(plugin.wake_unblock(cron, "123"))
     assert "cron" in run(plugin.wake_log(cron))
+    assert "cron" in run(plugin.wake_sleep(cron, ""))
+    assert "cron" in run(plugin.wake_later(cron, minutes=5))
+    assert "cron" in run(plugin.wake_cancel(cron, 1))
     assert plugin.store.query_actions() == []
+    assert plugin.store.list_pending() == []
     assert plugin.store.is_blocked("Bot-A", "123") is False
 
     # 被拉黑的人由 cron 代跑时，门卫也放行

@@ -196,7 +196,11 @@ def test_tools_refuse_group_chat(tmp_path):
     assert "私聊" in run(plugin.wake_block(group_event, "123", "x"))
     assert "私聊" in run(plugin.wake_unblock(group_event, "123"))
     assert "私聊" in run(plugin.wake_log(group_event))
+    assert "私聊" in run(plugin.wake_sleep(group_event, ""))
+    assert "私聊" in run(plugin.wake_later(group_event, minutes=5))
+    assert "私聊" in run(plugin.wake_cancel(group_event, 1))
     assert plugin.store.query_actions() == []
+    assert plugin.store.list_pending() == []
 
 
 def test_block_and_unblock_actions_name_the_blocked_person(tmp_path):

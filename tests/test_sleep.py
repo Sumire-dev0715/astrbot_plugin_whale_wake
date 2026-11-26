@@ -1,0 +1,272 @@
+"""睡眠（PLAN 3.13.6 R5.7）：睡着时补历史、记未读，到点或管理员叫醒后逐会话发起一轮。"""
+
+from __future__ import annotations
+
+import time
+
+from support import (
+    FakeClock,
+    FakeEvent,
+    PluginClass,
+    make_plugin,
+    run,
+    star_tools,
+)
+
+
+def _sleep(plugin, until=""):
+    return run(plugin.wake_sleep(FakeEvent(sender_id="999", name="她自己"), until))
+
+
+def _at(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def test_wake_sleep_sets_state_and_records(tmp_path):
+    plugin = make_plugin(tmp_path)
+    event = FakeEvent(sender_id="123", name="小林")
+
+    result = run(plugin.wake_sleep(event, ""))
+
+    assert "睡下" in result
+    assert plugin.wake_runtime.is_sleeping() is True
+    assert plugin.wake_runtime.sleep_until() is None
+    records = plugin.store.query_actions()
+    assert [record.action for record in records] == ["sleep"]
+    assert records[0].umo == event.unified_msg_origin
+    assert records[0].peer_name == "小林"
+    # 工具说明里要提醒睡前写日记、更新 self.md（PLAN 3.13.6）
+    doc = PluginClass.wake_sleep.__doc__ or ""
+    assert "日记" in doc
+    assert "self.md" in doc
+
+
+def test_sleep_until_must_be_in_the_future(tmp_path):
+    plugin = make_plugin(tmp_path)
+    plugin.wake_runtime.clock = FakeClock(1_000_000)
+
+    result = run(plugin.wake_sleep(FakeEvent(), _at(999_000)))
+
+    assert "已经过了" in result
+    assert plugin.wake_runtime.is_sleeping() is False
+    assert plugin.store.query_actions() == []
+
+
+def test_sleep_again_updates_the_wake_time(tmp_path):
+    plugin = make_plugin(tmp_path)
+    plugin.wake_runtime.clock = FakeClock(1_000_000)
+    _sleep(plugin, _at(1_000_100))
+
+    result = _sleep(plugin, _at(1_000_200))
+
+    assert "本来就睡着" in result
+    assert plugin.wake_runtime.sleep_until() == 1_000_200
+    assert len(plugin.store.query_actions()) == 2
+
+
+def test_sleeping_gate_backfills_history_and_counts_unread(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    plugin.wake_runtime.clock = clock
+    _sleep(plugin)
+
+    first = FakeEvent(sender_id="123", name="小林", message_str="在吗")
+    run(plugin.gate_blocked(first))
+
+    assert first.is_stopped() is True
+    umo = first.unified_msg_origin
+    manager = plugin.context.conversation_manager
+    assert manager.history(umo) == [
+        {"role": "user", "content": [{"type": "text", "text": "在吗"}]}
+    ]
+    unread = plugin.store.list_unread()
+    assert len(unread) == 1
+    assert (unread[0].platform_id, unread[0].umo, unread[0].count) == (
+        "Bot-A",
+        umo,
+        1,
+    )
+    assert unread[0].first_at == 1_000_000
+
+    clock.advance(60)
+    second = FakeEvent(sender_id="123", name="小林", message_str="还在吗")
+    run(plugin.gate_blocked(second))
+    unread = plugin.store.list_unread()
+    assert unread[0].count == 2
+    assert unread[0].first_at == 1_000_000  # 最早那条的时间不变
+    assert unread[0].last_at == 1_000_060
+    assert len(manager.history(umo)) == 2
+    # 睡着时一条都没叫醒她，也没有任何合成事件
+    assert star_tools.committed_events == []
+    # 消息正文只进会话历史，不进行动记录所在的状态库
+    raw = (plugin.data_dir / "whale_wake.sqlite3").read_bytes()
+    assert "在吗".encode() not in raw
+
+
+def test_sleeping_gate_creates_conversation_when_none_exists(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _sleep(plugin)
+    event = FakeEvent(sender_id="456", message_str="第一次说话")
+
+    run(plugin.gate_blocked(event))
+
+    # 没有当前对话时先建一个，再把这条用户消息补进去
+    history = plugin.context.conversation_manager.history(event.unified_msg_origin)
+    assert history == [
+        {"role": "user", "content": [{"type": "text", "text": "第一次说话"}]}
+    ]
+
+
+def test_until_wakes_and_runs_unread_sessions_in_order(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    plugin.wake_runtime.clock = clock
+    assert "睡下" in _sleep(plugin, _at(1_000_060))
+
+    early = FakeEvent(sender_id="111", name="甲", message_str="A 第一条")
+    clock.value = 1_000_010
+    run(plugin.gate_blocked(early))
+    late = FakeEvent(sender_id="222", name="乙", message_str="B 第一条")
+    clock.value = 1_000_020
+    run(plugin.gate_blocked(late))
+    star_tools.reset()
+
+    clock.value = 1_000_059
+    run(plugin.wake_runtime.tick())
+    assert plugin.wake_runtime.is_sleeping() is True
+    assert star_tools.committed_events == []
+
+    clock.value = 1_000_060
+    run(plugin.wake_runtime.tick())
+
+    assert plugin.wake_runtime.is_sleeping() is False
+    committed = star_tools.committed_events
+    assert [item.abm.sender.user_id for item in committed] == ["111", "222"]
+    assert all(item.abm.session_id == item.abm.sender.user_id for item in committed)
+    assert committed[0].abm.message_str.startswith("（系统提醒）")
+    assert "你刚醒" in committed[0].abm.message_str
+    assert "1 条未读" in committed[0].abm.message_str
+    assert plugin.store.list_unread() == []
+    wake_records = [
+        record
+        for record in plugin.store.query_actions()
+        if record.action == "wake"
+    ]
+    assert len(wake_records) == 1
+    assert "时间到了" in wake_records[0].reason
+
+
+def test_sleeping_passes_group_and_cron(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _sleep(plugin)
+
+    group = FakeEvent(private=False, message_str="群里说话")
+    run(plugin.gate_blocked(group))
+    assert group.is_stopped() is False
+
+    cron = FakeEvent(platform_name="cron", message_str="定时任务")
+    run(plugin.gate_blocked(cron))
+    assert cron.is_stopped() is False
+    assert plugin.store.list_unread() == []
+
+
+def test_blocked_person_is_still_dropped_while_sleeping(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _sleep(plugin)
+    run(plugin.wake_block(FakeEvent(sender_id="999"), "123", "骚扰"))
+
+    blocked = FakeEvent(sender_id="123", message_str="在吗")
+    run(plugin.gate_blocked(blocked))
+
+    assert blocked.is_stopped() is True
+    assert plugin.store.list_unread() == []  # 拉黑的人不记未读、不补历史
+    assert plugin.context.conversation_manager.history(
+        blocked.unified_msg_origin
+    ) == []
+
+
+def test_admin_wake_command_passes_gate_and_wakes(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    plugin.wake_runtime.clock = clock
+    _sleep(plugin)
+    run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
+    star_tools.reset()
+
+    # WakingCheckStage 会把 /wake 的前缀去掉，监听器看到的是 wake
+    admin = FakeEvent(sender_id="999", admin=True, message_str="wake")
+    run(plugin.gate_blocked(admin))
+    assert admin.is_stopped() is False  # 不会被当成未读吞掉
+    assert plugin.store.list_unread()[0].count == 1
+
+    run(plugin.admin_wake(admin))
+
+    assert admin.is_stopped() is True
+    assert plugin.wake_runtime.is_sleeping() is False
+    assert len(star_tools.committed_events) == 1
+    assert "1 条未读" in star_tools.committed_events[0].abm.message_str
+    records = plugin.store.query_actions()
+    assert [record.action for record in records] == ["wake", "sleep"]
+    assert records[0].reason == "管理员唤醒"
+
+
+def test_non_admin_wake_command_does_not_wake(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _sleep(plugin)
+    run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
+
+    ordinary = FakeEvent(sender_id="123", admin=False, message_str="wake")
+    run(plugin.admin_wake(ordinary))
+
+    assert ordinary.is_stopped() is False  # 监听器自己也不处理
+    assert plugin.wake_runtime.is_sleeping() is True
+
+
+def test_sleep_state_survives_restart(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    plugin.wake_runtime.clock = clock
+    _sleep(plugin, _at(1_000_120))
+
+    restarted = make_plugin(tmp_path)
+    restarted.wake_runtime.clock = FakeClock(1_000_050)
+    assert restarted.wake_runtime.is_sleeping() is True
+    assert restarted.wake_runtime.sleep_until() == 1_000_120
+    star_tools.reset()
+
+    restarted.wake_runtime.clock.value = 1_000_121
+    run(restarted.wake_runtime.tick())
+
+    assert restarted.wake_runtime.is_sleeping() is False
+    records = [
+        record
+        for record in restarted.store.query_actions()
+        if record.action == "wake"
+    ]
+    assert len(records) == 1
+
+
+def test_wake_runtime_startup_catches_missed_until(tmp_path):
+    """插件停着时睡到的时间过了：启动补一次醒来，行动记录注明错过。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    plugin.wake_runtime.clock = clock
+    _sleep(plugin, _at(1_000_060))
+
+    restarted = make_plugin(tmp_path)
+    restarted.wake_runtime.clock = FakeClock(1_000_500)
+
+    async def scenario():
+        await restarted.wake_runtime.start()
+        await restarted.wake_runtime.stop()
+
+    run(scenario())
+
+    assert restarted.wake_runtime.is_sleeping() is False
+    records = [
+        record
+        for record in restarted.store.query_actions()
+        if record.action == "wake"
+    ]
+    assert len(records) == 1
+    assert "错过" in records[0].reason
