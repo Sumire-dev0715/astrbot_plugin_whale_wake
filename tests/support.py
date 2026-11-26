@@ -24,7 +24,9 @@ store = astrbot_stub.import_core("store")
 skip = astrbot_stub.import_core("skip")
 turn_lock = astrbot_stub.import_core("turn_lock")
 prompts = astrbot_stub.import_core("prompts")
+wake = astrbot_stub.import_core("wake")
 star_tools = astrbot_stub.StarTools
+session_lock_manager = astrbot_stub.session_lock_manager
 
 
 class FakeConversation:
@@ -81,6 +83,16 @@ class FakeConversationManager:
         return list(self._histories.get(cid, [])) if cid else []
 
 
+class FakePlatformManager:
+    """只有 get_insts；测试用来模拟平台适配器有没有初始化。"""
+
+    def __init__(self, insts: list | None = None):
+        self._insts = list(insts or [])
+
+    def get_insts(self):
+        return list(self._insts)
+
+
 class FakeContext:
     """插件读 AstrBot 全局配置、补会话历史用的最小上下文。"""
 
@@ -88,6 +100,7 @@ class FakeContext:
         self,
         config: dict | None = None,
         conversation_manager: FakeConversationManager | None = None,
+        platform_manager: FakePlatformManager | None = None,
     ):
         self._config = config or {}
         self.conversation_manager = (
@@ -95,6 +108,7 @@ class FakeContext:
             if conversation_manager is not None
             else FakeConversationManager()
         )
+        self.platform_manager = platform_manager
 
     def get_config(self, umo: str | None = None):
         return self._config
@@ -103,6 +117,14 @@ class FakeContext:
 class FakeMessageObj:
     def __init__(self, message_id: str = "1001"):
         self.message_id = message_id
+
+
+class FakeComponent:
+    """模仿 AstrBot 的消息组件：type 是带 value 的枚举。"""
+
+    def __init__(self, kind: str, text: str = ""):
+        self.type = types.SimpleNamespace(value=kind, name=kind)
+        self.text = text
 
 
 class FakeEvent:
@@ -122,6 +144,7 @@ class FakeEvent:
         group_id: str = "9",
         platform_name: str = "aiocqhttp",
         self_id: str = "10000",
+        components: list | None = None,
     ):
         self._platform_id = platform_id
         self._sender_id = sender_id
@@ -138,6 +161,7 @@ class FakeEvent:
         )
         self.message_str = message_str
         self.message_obj = FakeMessageObj(message_id)
+        self._components = list(components or [])
         self._extras: dict = {}
         self._stopped = False
         self.sent: list = []
@@ -159,6 +183,9 @@ class FakeEvent:
 
     def get_message_str(self):
         return self.message_str
+
+    def get_messages(self):
+        return list(self._components)
 
     def is_private_chat(self):
         return self._private
@@ -233,6 +260,26 @@ def make_plugin(tmp_path: Path, **config) -> PluginClass:
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def wake_event(record) -> FakeEvent:
+    """把 StarTools 记下的合成事件还原成 FakeEvent，供钩子断言。"""
+    abm = record.abm
+    return FakeEvent(
+        platform_id=record.platform,
+        sender_id=abm.sender.user_id,
+        umo=f"{record.platform}:FriendMessage:{abm.session_id}",
+        message_id=abm.message_id,
+        message_str=abm.message_str,
+    )
+
+
+async def start_wake_rounds(plugin, records) -> None:
+    """模拟合成唤醒真的进了 agent：on_agent_begin 现在会清未读。"""
+    for record in records:
+        await plugin.remember_turn_start(
+            wake_event(record), types.SimpleNamespace(messages=[])
+        )
 
 
 def message_text(message) -> str:

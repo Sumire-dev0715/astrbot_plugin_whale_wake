@@ -457,6 +457,16 @@ class StateStore:
             conn.commit()
             return cursor.rowcount > 0
 
+    def reschedule_pending(self, pending_id: int, due_at: float) -> bool:
+        """投递失败时把同一条唤醒往后挪，次数不变。"""
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "UPDATE pending_wakes SET due_at = ? WHERE id = ?",
+                (float(due_at), int(pending_id)),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
     def delete_pending(self, pending_id: int) -> bool:
         with closing(self._connect()) as conn:
             cursor = conn.execute(

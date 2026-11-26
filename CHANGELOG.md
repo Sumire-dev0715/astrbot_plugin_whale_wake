@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.1.0-dev.3
+
+### 修复
+
+- 启动顺序：AstrBot 先加载插件、后初始化平台适配器，定时任务改到 `on_astrbot_loaded` 再启动（热重载时平台已就绪则直接启动），避免重启补发时 `create_event` 找不到平台、把待唤醒当成已补发消费掉。
+- 投递失败不再丢：待唤醒投不出去时往后挪 `WAKE_RETRY_SECONDS` 重试，不消费次数、不记“被唤醒”；未读投出去后要等 `on_agent_begin`（`round_started`）才清，没真正开跑的按 `UNREAD_RETRY_SECONDS` 重投；目标会话关闭 AI 能力时保留未读/待唤醒。加载时补记全局 `provider_settings.enable` 与 `provider_settings.wake_prefix` 的 warning。
+- 门卫不再只看 `message_id` 前缀：自己投的唤醒编号登记在本进程的随机编号表里，webchat / OpenAPI 客户端伪造 `whale-wake:` 不会绕过拉黑、睡眠补历史或未读。
+- 睡着时补历史改为按消息段生成内容：文字照原样，图片/语音/视频/文件/At 等用占位符，纯附件也有历史记录，不再出现“N 条未读但历史为空”。
+- 不定时唤醒在排的时候按区间分桶随机挑好全部时刻并存在 meta 里，重启后照原计划；区间已过时剩余次数至少隔 `REPEAT_GAP_SECONDS`，不会在一秒内连发。
+- 定时循环用 `asyncio.Event` 被新约的唤醒/睡下/取消叫醒，不用等下一次 60 秒轮询；`wake()` 加锁并记录在途未读，`tick()` 加锁，投递成功但删除待唤醒失败时用 done 标记防止重发。
+- 新增真实容器测试：真实 `StarTools.create_message` / `create_event` 造合成事件，经真实 `call_event_hook` 触发插件的 `on_llm_request`；另补启动顺序、投递失败重试、伪造 message_id、纯附件补历史、会话锁互斥、区间不连发、并发唤醒、删除失败不重发、被拉黑管理员 `/wake` 等桩测试。
+
 ## v0.1.0-dev.2
 
 ### 新增

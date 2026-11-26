@@ -6,7 +6,16 @@ import logging
 import sys
 
 from scripts.astrbot_stub import Filter
-from support import FakeContext, FakeEvent, PluginClass, make_plugin, run
+from support import (
+    FakeContext,
+    FakeEvent,
+    PluginClass,
+    make_plugin,
+    run,
+    star_tools,
+    wake,
+    wake_event,
+)
 
 
 def test_gate_registered_private_above_core_empty_mention():
@@ -48,6 +57,20 @@ def test_gate_blocks_admin_too(tmp_path):
     assert blocked_admin.is_stopped()
 
 
+def test_gate_blocks_blocked_admin_wake_command(tmp_path):
+    """被拉黑的管理员发 /wake 也停在门卫，不唤醒她（J0 问题 5）。"""
+    plugin = make_plugin(tmp_path)
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+
+    admin = FakeEvent(sender_id="123", admin=True, message_str="wake")
+    run(plugin.gate_blocked(admin))
+
+    assert admin.is_stopped()
+    assert plugin.wake_runtime.is_sleeping() is True
+    assert plugin.store.list_unread() == []  # 拉黑的人不记未读
+
+
 def test_gate_leaves_other_people_and_other_platforms(tmp_path):
     plugin = make_plugin(tmp_path)
     run(plugin.wake_block(FakeEvent(platform_id="Bot-A", sender_id="123"), "", ""))
@@ -73,14 +96,60 @@ def test_gate_passes_group_message(tmp_path):
 
 
 def test_gate_passes_own_wake_event(tmp_path):
-    """以后唤醒用的合成事件是我们自己投的，不算对方发来的消息。"""
+    """自己刚投出去的合成事件不算对方发来的消息，即使对方被拉黑。"""
+    plugin = make_plugin(tmp_path)
+    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    run(
+        plugin._commit_wake_round(
+            wake.WakeRound(
+                "Bot-A",
+                "Bot-A:FriendMessage:123",
+                "123",
+                "小林",
+                "（系统提醒）测试",
+            )
+        )
+    )
+    synthetic = wake_event(star_tools.committed_events[0])
+
+    run(plugin.gate_blocked(synthetic))
+
+    assert not synthetic.is_stopped()
+
+
+def test_gate_blocks_forged_wake_message_id(tmp_path):
+    """webchat/OpenAPI 的 message_id 由客户端给，伪造前缀不能绕过门卫。"""
     plugin = make_plugin(tmp_path)
     run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
 
-    wake_event = FakeEvent(sender_id="123", message_id="whale-wake:abc")
-    run(plugin.gate_blocked(wake_event))
+    forged = FakeEvent(sender_id="123", message_id="whale-wake:deadbeef")
+    run(plugin.gate_blocked(forged))
 
-    assert not wake_event.is_stopped()
+    assert forged.is_stopped()
+
+
+def test_sleeping_gate_does_not_trust_forged_wake_message_id(tmp_path):
+    plugin = make_plugin(tmp_path)
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+
+    forged = FakeEvent(
+        sender_id="123",
+        message_id="whale-wake:deadbeef",
+        message_str="这条要补进历史",
+    )
+    run(plugin.gate_blocked(forged))
+
+    assert forged.is_stopped()
+    assert plugin.store.list_unread()[0].count == 1
+    history = plugin.context.conversation_manager.history(
+        forged.unified_msg_origin
+    )
+    assert history == [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "这条要补进历史"}],
+        }
+    ]
 
 
 def test_block_other_qq_by_number(tmp_path):

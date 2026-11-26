@@ -238,6 +238,7 @@ EXPECTED_HOOKS = [
     "release_after_message",
     "remember_turn_start",
     "rewrite_skip_turn",
+    "start_wake_runtime",
     "wake_block",
     "wake_cancel",
     "wake_later",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -10,13 +11,16 @@ from support import (
     FakeClock,
     FakeContext,
     FakeEvent,
+    FakePlatformManager,
     FakeRequest,
     PluginClass,
     make_plugin,
     main,
     prompts,
     run,
+    start_wake_rounds,
     star_tools,
+    wake,
 )
 
 
@@ -204,23 +208,135 @@ def test_irregular_wake_limits_and_repeats(tmp_path):
     assert "同时给 window_minutes" in run(plugin.wake_later(event, times=2))
     assert plugin.store.list_pending() == []
 
-    # 让随机时刻都落在区间起点，便于确定性地数次数
-    plugin.wake_runtime.rand = lambda low, high: low
-    reply = run(plugin.wake_later(event, window_minutes=60, times=3, note="随机醒"))
+    # 随机时刻在排的时候按区间分桶挑好：同一次计划不会到最后挤在一起
+    plugin.wake_runtime.rand = lambda low, high: high
+    clock = plugin.wake_runtime.clock
+    reply = run(plugin.wake_later(event, window_minutes=3, times=3, note="随机醒"))
     assert "随机醒 3 次" in reply
     pending = plugin.store.list_pending()
     assert len(pending) == 1  # 一条记录记多次，不占三个名额
     assert pending[0].repeat_total == 3
-    assert pending[0].window_end == 1_003_600
-    assert pending[0].due_at == 1_000_000
-    for _ in range(3):
+    times = plugin.wake_runtime._load_pending_times(pending[0].id)
+    assert times is not None
+    assert [round(item - 1_000_000) for item in times] == [60, 120, 180]
+
+    for index, due in enumerate(times):
+        clock.value = due - 1
         run(plugin.wake_runtime.tick())
+        assert len(star_tools.committed_events) == index
+        clock.value = due
+        run(plugin.wake_runtime.tick())
+        assert len(star_tools.committed_events) == index + 1
     assert plugin.store.list_pending() == []
-    assert len(star_tools.committed_events) == 3
     assert all(
         "你约过的：随机醒" in item.abm.message_str
         for item in star_tools.committed_events
     )
+
+
+def test_new_wake_signals_the_timer(tmp_path):
+    """新约的唤醒不用等下一次 60 秒轮询。"""
+    plugin = make_plugin(tmp_path)
+    _use_clock(plugin, FakeClock(1_000_000))
+    assert plugin.wake_runtime._wakeup.is_set() is False
+
+    run(plugin.wake_later(FakeEvent(sender_id="123"), minutes=5))
+
+    assert plugin.wake_runtime._wakeup.is_set() is True
+
+
+def test_concurrent_wake_delivers_one_round(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _use_clock(plugin, FakeClock(1_000_000))
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
+    original = plugin._commit_wake_round
+
+    async def slow_deliver(wake_round):
+        await asyncio.sleep(0.02)
+        return await original(wake_round)
+
+    plugin.wake_runtime.deliver = slow_deliver
+
+    async def scenario():
+        await asyncio.gather(
+            plugin.wake_runtime.wake("管理员唤醒"),
+            plugin.wake_runtime.wake("另一个唤醒"),
+        )
+
+    run(scenario())
+
+    assert len(star_tools.committed_events) == 1
+
+
+def test_delete_failure_does_not_resend_round(tmp_path):
+    """投递成功但删待唤醒失败时，下一次 tick 只补收尾，不再发一遍。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    run(plugin.wake_later(FakeEvent(sender_id="123"), minutes=1))
+    pending = plugin.store.list_pending()[0]
+    original_delete = plugin.store.delete_pending
+    failed = {"once": True}
+
+    def flaky_delete(pending_id):
+        if failed["once"]:
+            failed["once"] = False
+            raise RuntimeError("database is locked")
+        return original_delete(pending_id)
+
+    plugin.store.delete_pending = flaky_delete
+    clock.value = pending.due_at
+    run(plugin.wake_runtime.tick())
+
+    assert len(star_tools.committed_events) == 1
+    assert len(plugin.store.list_pending()) == 1
+
+    run(plugin.wake_runtime.tick())
+
+    assert len(star_tools.committed_events) == 1
+    assert plugin.store.list_pending() == []
+
+
+def test_advance_failure_does_not_resend_round(tmp_path):
+    """投递成功但推进不定时唤醒失败时，下一次 tick 只补收尾。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    plugin.wake_runtime.rand = lambda low, high: low
+    run(
+        plugin.wake_later(
+            FakeEvent(sender_id="123"), window_minutes=2, times=2, note="两次"
+        )
+    )
+    original_advance = plugin.store.advance_pending
+    failed = {"once": True}
+
+    def flaky_advance(pending_id, due_at):
+        if failed["once"]:
+            failed["once"] = False
+            raise RuntimeError("database is locked")
+        return original_advance(pending_id, due_at)
+
+    plugin.store.advance_pending = flaky_advance
+    run(plugin.wake_runtime.tick())
+
+    assert len(star_tools.committed_events) == 1
+    pending = plugin.store.list_pending()
+    assert len(pending) == 1
+    assert pending[0].repeat_done == 0
+
+    run(plugin.wake_runtime.tick())
+
+    assert len(star_tools.committed_events) == 1
+    pending = plugin.store.list_pending()
+    assert len(pending) == 1
+    assert pending[0].repeat_done == 1
+
+    clock.value = pending[0].due_at
+    run(plugin.wake_runtime.tick())
+    assert len(star_tools.committed_events) == 2
+    assert plugin.store.list_pending() == []
 
 
 def test_reply_does_not_cancel_pending_wake(tmp_path):
@@ -255,7 +371,106 @@ def test_scheduled_wake_wakes_sleeping_and_mentions_unread(tmp_path):
     assert len(texts) == 2
     assert "你刚醒，这里有 1 条未读" in texts[0]  # 先提未读
     assert "你约过的：起来看看" in texts[1]
+    run(start_wake_rounds(plugin, star_tools.committed_events))
     assert plugin.store.list_unread() == []
+
+
+def test_plugin_defers_timer_until_platforms_are_ready(tmp_path):
+    """AstrBot 冷启动时插件比平台适配器先加载，不能立刻补发。"""
+
+    async def scenario():
+        plugin = PluginClass(
+            FakeContext(platform_manager=FakePlatformManager([])), {}
+        )
+        assert plugin._wake_start_task is None
+        await plugin.start_wake_runtime()
+        assert plugin._wake_start_task is not None
+        await plugin.terminate()
+
+    run(scenario())
+
+
+def test_plugin_starts_timer_when_platforms_already_loaded(tmp_path):
+    """热重载时平台已经初始化，可以直接启动定时任务。"""
+
+    async def scenario():
+        plugin = PluginClass(
+            FakeContext(platform_manager=FakePlatformManager([object()])), {}
+        )
+        assert plugin._wake_start_task is not None
+        await plugin.terminate()
+
+    run(scenario())
+
+
+def test_failed_pending_delivery_is_kept_and_retried(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    run(
+        plugin.wake_later(
+            FakeEvent(sender_id="123", name="小林"), minutes=1, note="起来"
+        )
+    )
+    pending = plugin.store.list_pending()[0]
+    star_tools.create_event_error = RuntimeError("Platform not found")
+
+    clock.value = pending.due_at
+    run(plugin.wake_runtime.tick())
+
+    assert star_tools.committed_events == []
+    still = plugin.store.list_pending()
+    assert len(still) == 1
+    assert still[0].due_at == pending.due_at + wake.WAKE_RETRY_SECONDS
+    assert [
+        record for record in plugin.store.query_actions() if record.action == "woken"
+    ] == []
+
+    star_tools.create_event_error = None
+    clock.value = still[0].due_at
+    run(plugin.wake_runtime.tick())
+
+    assert plugin.store.list_pending() == []
+    assert len(star_tools.committed_events) == 1
+    assert "你约过的：起来" in star_tools.committed_events[0].abm.message_str
+
+
+def test_failed_unread_delivery_is_kept_and_retried(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
+    star_tools.create_event_error = RuntimeError("Platform not found")
+
+    run(plugin.wake_runtime.wake("测试醒来"))
+    assert star_tools.committed_events == []
+    assert plugin.store.list_unread()[0].count == 1
+
+    star_tools.create_event_error = None
+    clock.value += wake.UNREAD_RETRY_SECONDS
+    run(plugin.wake_runtime.tick())
+
+    assert len(star_tools.committed_events) == 1
+    # 投出去还没进 agent，未读先留着；on_agent_begin 才清
+    assert plugin.store.list_unread()[0].count == 1
+    run(start_wake_rounds(plugin, star_tools.committed_events))
+    assert plugin.store.list_unread() == []
+
+
+def test_target_session_llm_off_keeps_pending(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    plugin.context = FakeContext({"provider_settings": {"enable": False}})
+    run(plugin.wake_later(FakeEvent(sender_id="123"), minutes=1))
+    pending = plugin.store.list_pending()[0]
+
+    clock.value = pending.due_at
+    run(plugin.wake_runtime.tick())
+
+    assert star_tools.committed_events == []
+    assert len(plugin.store.list_pending()) == 1
 
 
 def test_restart_restores_pending_and_fires_missed_once(tmp_path):
@@ -336,7 +551,8 @@ def test_load_warns_when_private_wake_premise_is_broken(tmp_path, caplog):
             "platform_settings": {
                 "friend_message_needs_wake_prefix": True,
                 "id_whitelist": ["Bot-A:FriendMessage:123"],
-            }
+            },
+            "provider_settings": {"enable": False, "wake_prefix": "bot"},
         }
     )
     caplog.set_level(logging.WARNING)
@@ -345,6 +561,8 @@ def test_load_warns_when_private_wake_premise_is_broken(tmp_path, caplog):
 
     assert "friend_message_needs_wake_prefix" in caplog.text
     assert "白名单" in caplog.text
+    assert "provider_settings.enable" in caplog.text
+    assert "provider_settings.wake_prefix" in caplog.text
 
 
 def test_runtime_stop_is_idempotent(tmp_path):

@@ -11,13 +11,21 @@
 到点、管理员指令。``wake()`` 只负责把每个有未读的会话按最早未读时间排好
 再交给 ``deliver``；真正构造合成事件、投进 AstrBot 队列的是 main.py。
 
+投递成功不等于这一轮真的跑起来：AstrBot 可能在管道里把合成事件静默丢掉
+（提供商唤醒前缀、会话关闭 AI 等）。所以未读要等 ``on_agent_begin`` 调
+:meth:`WakeRuntime.round_started` 才清；投不出去或一直没跑起来的，按
+``UNREAD_RETRY_SECONDS`` 重试。到点的待唤醒只有投递成功才消费，失败时往后
+挪 ``WAKE_RETRY_SECONDS`` 再试，不会无声丢掉。
+
 上限（PLAN 3.13.6）：每个会话最多挂 3 个唤醒，同一个机器人最多 10 个；
-不定时唤醒一次最多 5 次，区间不超过 24 小时。重复次数算在一条记录里。
+不定时唤醒一次最多 5 次，区间不超过 24 小时。重复次数算在一条记录里，
+具体时刻在排的时候按区间分桶随机挑好，存在 meta 里，重启后照原计划醒。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
@@ -45,8 +53,12 @@ META_SLEEP_UNTIL = "sleep_until"
 META_SLEEP_PLATFORM = "sleep_platform"
 META_SLEEP_UMO = "sleep_umo"
 META_SLEEP_PEER = "sleep_peer"
-# 待唤醒的对方称呼单独放 meta，状态库表结构沿用上一版
+# 待唤醒的附加信息单独放 meta，状态库表结构沿用上一版
 PENDING_PEER_PREFIX = "pending_peer:"
+PENDING_TIMES_PREFIX = "pending_times:"
+PENDING_DONE_PREFIX = "pending_done:"
+# 已经投递过的次数下标；收尾（推进/删除）失败时下次只补收尾不再发
+PENDING_FIRED_PREFIX = "pending_fired:"
 
 MAX_PENDING_PER_SESSION = 3
 MAX_PENDING_GLOBAL = 10
@@ -56,11 +68,20 @@ MAX_WINDOW_SECONDS = 24 * 3600
 # 后台定时任务的节奏：没有到点项时最多睡这么久，有到点项时贴着到点时间醒
 DEFAULT_TICK_SECONDS = 60.0
 MIN_TICK_SECONDS = 1.0
+# 投递失败时同一条待唤醒隔多久再试
+WAKE_RETRY_SECONDS = 60.0
+# 未读发起一轮后，等这么久还没真正开跑就再投一次
+UNREAD_RETRY_SECONDS = 300.0
+# 不定时唤醒的区间已经过去时，剩余次数至少隔这么久再醒
+REPEAT_GAP_SECONDS = 60.0
 
 # 唤醒提醒的固定开头，方便和真实用户消息区分（PLAN 3.13.2 重跑复核）
 REMINDER_PREFIX = "（系统提醒）"
 WAKE_AGAIN_REASON = "约好的唤醒"
 WAKE_MISSED_REASON = "错过的唤醒，补发一次"
+
+ROUND_UNREAD = "unread"
+ROUND_SCHEDULED = "scheduled"
 
 
 @dataclass(frozen=True)
@@ -72,9 +93,10 @@ class WakeRound:
     sender_id: str
     peer_name: str
     text: str
+    kind: str = ROUND_UNREAD
 
 
-# deliver 返回是否真的投进了事件队列；失败时未读保留，下次醒来再提
+# deliver 返回是否真的投进了事件队列；失败时未读保留，待唤醒往后挪再试
 Deliver = Callable[[WakeRound], Awaitable[bool]]
 
 
@@ -96,6 +118,14 @@ class WakeRuntime:
         self._sleeping = store.get_meta(META_SLEEPING) == "1"
         self._sleep_until = _as_float(store.get_meta(META_SLEEP_UNTIL))
         self._task: asyncio.Task | None = None
+        # wake() 重入会重复发起同一批未读；tick() 重入会重复消费同一条待唤醒
+        self._wake_lock = asyncio.Lock()
+        self._tick_lock = asyncio.Lock()
+        # 新约的唤醒要能叫醒定时循环，不用干等 DEFAULT_TICK_SECONDS
+        self._wakeup = asyncio.Event()
+        self._unread_retry_at = 0.0
+        # 已经投出去、还没进 agent 的未读：同一个会话别重复发起
+        self._inflight_unread: dict[tuple[str, str], float] = {}
 
     # ------------------------------------------------------------ 状态
 
@@ -138,6 +168,7 @@ class WakeRuntime:
             peer_name=peer_name,
             reason=reason,
         )
+        self._signal_timer()
         if already:
             return "本来就睡着；醒来时间已更新。"
         return "睡下了。睡着时收到的私聊只补进历史、记成未读，不会叫醒你。"
@@ -151,9 +182,26 @@ class WakeRuntime:
         peer_name: str = "",
     ) -> None:
         """睡着时收到一条私聊：按会话累加未读，等醒来一起说。"""
-        self.store.add_unread(
-            platform_id, umo, peer_name, ts=self.clock()
-        )
+        self.store.add_unread(platform_id, umo, peer_name, ts=self.clock())
+
+    def unread_retry_due(self) -> bool:
+        """是不是该重投还没真正跑起来的未读。"""
+        return self.clock() >= self._unread_retry_at
+
+    async def round_started(self, wake_round: WakeRound) -> None:
+        """合成唤醒真的进入 agent 了：未读那一轮这时才算送达。"""
+        if wake_round.kind != ROUND_UNREAD:
+            return
+        async with self._wake_lock:
+            self._inflight_unread.pop(
+                (wake_round.platform_id, wake_round.umo), None
+            )
+            try:
+                self.store.clear_unread(
+                    wake_round.platform_id, wake_round.umo
+                )
+            except Exception:  # noqa: BLE001 - 清不掉下次 tick 还会重试
+                logger.warning(LOG_PREFIX + "清除未读失败")
 
     # ------------------------------------------------------------ 醒来
 
@@ -167,9 +215,25 @@ class WakeRuntime:
     ) -> list[WakeRound]:
         """醒来：清掉睡眠状态，给每个有未读的会话发起一轮。
 
-        会话按最早未读时间排序；投递成功的会话才清未读，投递失败的留到
-        下次醒来再提。返回这一轮实际投出去的会话。
+        会话按最早未读时间排序；投递成功的会话等 ``round_started`` 才清
+        未读，投递失败的留到下次重试。返回这一轮投出去的会话。
         """
+        async with self._wake_lock:
+            return await self._wake_locked(
+                reason,
+                platform_id=platform_id,
+                umo=umo,
+                peer_name=peer_name,
+            )
+
+    async def _wake_locked(
+        self,
+        reason: str,
+        *,
+        platform_id: str,
+        umo: str,
+        peer_name: str,
+    ) -> list[WakeRound]:
         was_sleeping = self._sleeping
         self._set_sleeping(False, None)
         unread_items = self.store.list_unread()
@@ -192,23 +256,45 @@ class WakeRuntime:
             peer_name=peer_name,
             reason=reason,
         )
+        rounds = await self._deliver_unread_locked(unread_items)
+        if not was_sleeping and not rounds:
+            logger.debug(LOG_PREFIX + "收到唤醒，但没有新投出去的未读")
+        return rounds
+
+    async def retry_unread(self) -> list[WakeRound]:
+        """重投还没真正跑起来的未读（仍按最早未读排序）。"""
+        async with self._wake_lock:
+            return await self._deliver_unread_locked()
+
+    async def _deliver_unread_locked(
+        self, unread_items: list | None = None
+    ) -> list[WakeRound]:
+        items = self.store.list_unread() if unread_items is None else unread_items
         rounds: list[WakeRound] = []
-        for unread in unread_items:
-            sender_id = _sender_of(unread.umo)
+        now = self.clock()
+        for unread in items:
+            key = (unread.platform_id, unread.umo)
+            committed_at = self._inflight_unread.get(key)
+            if committed_at is not None and now - committed_at < UNREAD_RETRY_SECONDS:
+                # 上一轮还在队列里/还没真正开跑，别重复发起
+                continue
             wake_round = WakeRound(
                 platform_id=unread.platform_id,
                 umo=unread.umo,
-                sender_id=sender_id,
+                sender_id=_sender_of(unread.umo),
                 peer_name=unread.peer_name,
                 text=(
                     f"{REMINDER_PREFIX}你刚醒，这里有 {unread.count} 条未读。"
                 ),
             )
             if await self._deliver(wake_round):
-                self.store.clear_unread(unread.platform_id, unread.umo)
+                self._inflight_unread[key] = now
                 rounds.append(wake_round)
-        if not was_sleeping and not rounds:
-            logger.debug(LOG_PREFIX + "收到唤醒，但本来醒着且没有未读")
+        if items:
+            # 已经投出去的也要等 round_started；没等到就在这个时间点后重投
+            self._unread_retry_at = now + UNREAD_RETRY_SECONDS
+        else:
+            self._unread_retry_at = 0.0
         return rounds
 
     # ------------------------------------------------------------ 约唤醒
@@ -237,6 +323,7 @@ class WakeRuntime:
         if window_value < 0:
             return None, "window_minutes 要大于 0。"
         has_window = window_value > 0
+        pending_times: list[float] | None = None
         if has_window:
             if str(at or "").strip() or minutes_value > 0:
                 return None, "at / minutes 和 window_minutes 只能给一种。"
@@ -245,7 +332,11 @@ class WakeRuntime:
                 return None, "不定时唤醒的区间不能超过 24 小时。"
             if not 1 <= times_value <= MAX_REPEAT_TIMES:
                 return None, f"不定时唤醒一次最多 {MAX_REPEAT_TIMES} 次。"
-            due_at = self._pick(now, now + window_seconds)
+            # 按区间分桶随机挑好全部时刻，避免区间末尾连发
+            pending_times = self._spread_times(
+                now, now + window_seconds, times_value
+            )
+            due_at = pending_times[0]
             kind = "window"
             window_end: float | None = now + window_seconds
             reason = f"区间 {window_value:g} 分钟内 {times_value} 次"
@@ -308,6 +399,8 @@ class WakeRuntime:
             logger.warning(LOG_PREFIX + "写入待唤醒失败")
             return None, "唤醒暂时约不上，等会儿再试。"
         self._save_pending_peer(pending_id, peer_name)
+        if pending_times is not None:
+            self._save_pending_times(pending_id, pending_times)
         self._record(
             ACTION_WAKE_LATER,
             platform_id=platform_id,
@@ -316,13 +409,13 @@ class WakeRuntime:
             target=str(pending_id),
             reason=reason,
         )
-        when = format_ts(due_at)
+        self._signal_timer()
         if has_window:
             return pending_id, (
                 f"约好了，编号 {pending_id}：接下来 {window_value:g} 分钟里"
                 f"随机醒 {times_value} 次。"
             )
-        return pending_id, f"约好了，编号 {pending_id}：{when}。"
+        return pending_id, f"约好了，编号 {pending_id}：{format_ts(due_at)}。"
 
     def cancel(
         self, pending_id: int, *, platform_id: str | None = None
@@ -353,7 +446,8 @@ class WakeRuntime:
             peer_name=_peer_of(self.store, pending),
             target=str(number),
         )
-        self._forget_pending_peer(number)
+        self._forget_pending_meta(number)
+        self._signal_timer()
         return "已取消。"
 
     # ------------------------------------------------------------ 定时
@@ -377,6 +471,10 @@ class WakeRuntime:
 
     async def tick(self) -> None:
         """检查一次到点项；测试直接调它，生产由后台循环调。"""
+        async with self._tick_lock:
+            await self._tick_locked()
+
+    async def _tick_locked(self) -> None:
         now = self.clock()
         if (
             self._sleeping
@@ -387,6 +485,12 @@ class WakeRuntime:
         for pending in self.store.list_pending():
             if pending.due_at <= now:
                 await self._fire_pending(pending, missed=False)
+        if not self._sleeping and self.unread_retry_due():
+            try:
+                if self.store.list_unread():
+                    await self.retry_unread()
+            except Exception:  # noqa: BLE001 - 重投失败下次再来
+                logger.warning(LOG_PREFIX + "重投未读失败")
 
     def next_due(self) -> float | None:
         """最近一个要处理的时间点：睡到的时间或待唤醒里最早的。"""
@@ -397,18 +501,33 @@ class WakeRuntime:
 
     async def _catch_up(self) -> None:
         """插件停着时到点的唤醒：补发一次，并记成错过。"""
-        now = self.clock()
-        if (
-            self._sleeping
-            and self._sleep_until is not None
-            and self._sleep_until <= now
-        ):
-            await self.wake("错过的醒来时间，补醒")
-        for pending in self.store.list_pending():
-            if pending.due_at <= now:
-                await self._fire_pending(pending, missed=True)
+        async with self._tick_lock:
+            now = self.clock()
+            if (
+                self._sleeping
+                and self._sleep_until is not None
+                and self._sleep_until <= now
+            ):
+                await self.wake("错过的醒来时间，补醒")
+            for pending in self.store.list_pending():
+                if pending.due_at <= now:
+                    await self._fire_pending(pending, missed=True)
+            if not self._sleeping:
+                try:
+                    if self.store.list_unread():
+                        await self.retry_unread()
+                except Exception:  # noqa: BLE001
+                    logger.warning(LOG_PREFIX + "重投未读失败")
 
     async def _fire_pending(self, pending: PendingWake, *, missed: bool) -> None:
+        if self._pending_done(pending.id):
+            # 上一次已经投出去，只是删除失败；只补收尾，不再发一遍
+            self._finish_pending(pending)
+            return
+        if self._pending_fired(pending.id, pending.repeat_done):
+            # 这一次已经投出去，只是推进/删除失败；只补收尾
+            self._consume_pending(pending)
+            return
         peer_name = _peer_of(self.store, pending)
         if self._sleeping:
             # 约好的唤醒也是一种叫醒：先把睡觉状态收掉，未读一起提
@@ -424,43 +543,89 @@ class WakeRuntime:
             sender_id=_sender_of(pending.umo),
             peer_name=peer_name,
             text=_scheduled_text(pending.note),
+            kind=ROUND_SCHEDULED,
         )
-        delivered = await self._deliver(wake_round)
-        if delivered:
-            self._record(
-                ACTION_WOKEN,
-                platform_id=pending.platform_id,
-                umo=pending.umo,
-                peer_name=peer_name,
-                reason=WAKE_MISSED_REASON if missed else WAKE_AGAIN_REASON,
-            )
-        # 不管这次投没投出去，都只补发一次
-        if pending.repeat_done + 1 < pending.repeat_total:
+        if not await self._deliver(wake_round):
+            # 投不出去就往后挪，不消费次数也不记“被唤醒”
             try:
-                self.store.advance_pending(
-                    pending.id, self._next_repeat_time(pending)
+                self.store.reschedule_pending(
+                    pending.id, self.clock() + WAKE_RETRY_SECONDS
                 )
             except Exception:  # noqa: BLE001 - 下次 tick 会再遇到这条
-                logger.warning(LOG_PREFIX + "更新不定时唤醒失败")
-        else:
-            try:
-                self.store.delete_pending(pending.id)
-                self._forget_pending_peer(pending.id)
-            except Exception:  # noqa: BLE001
-                logger.warning(LOG_PREFIX + "删除已到点的唤醒失败")
+                logger.warning(LOG_PREFIX + "延后待唤醒失败")
+            return
+        # 入队成功就算这次唤醒已触发；之后管道静默丢弃属于 J0 记录的
+        # 部署前提（提供商唤醒前缀、平台白名单等），加载时会对已知项记 warning
+        self._record(
+            ACTION_WOKEN,
+            platform_id=pending.platform_id,
+            umo=pending.umo,
+            peer_name=peer_name,
+            reason=WAKE_MISSED_REASON if missed else WAKE_AGAIN_REASON,
+        )
+        self._mark_pending_fired(pending.id, pending.repeat_done)
+        self._consume_pending(pending)
+
+    def _consume_pending(self, pending: PendingWake) -> None:
+        if pending.kind == "window":
+            times = self._load_pending_times(pending.id)
+            if times:
+                # 只留比这次到点更晚的；时刻表没保存成功时也不会重复
+                remaining = _spread_remaining(
+                    [item for item in times if item > pending.due_at],
+                    self.clock(),
+                )
+                if remaining:
+                    try:
+                        self.store.advance_pending(pending.id, remaining[0])
+                        self._save_pending_times(pending.id, remaining)
+                    except Exception:  # noqa: BLE001
+                        logger.warning(LOG_PREFIX + "更新不定时唤醒失败")
+                    return
+            elif pending.repeat_done + 1 < pending.repeat_total:
+                # 时刻表丢了：区间还在就在区间里挑，过点了至少隔一分钟
+                try:
+                    self.store.advance_pending(
+                        pending.id, self._next_repeat_time(pending)
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.warning(LOG_PREFIX + "更新不定时唤醒失败")
+                return
+        self._finish_pending(pending)
 
     def _next_repeat_time(self, pending: PendingWake) -> float:
         now = self.clock()
         window_end = pending.window_end
         if window_end is None or window_end <= now:
-            return now
+            return now + REPEAT_GAP_SECONDS
         return self._pick(now, window_end)
+
+    def _finish_pending(self, pending: PendingWake) -> None:
+        # 先留“已投递”标记：删库这次失败，下次 tick 也不会再发一遍
+        self._mark_pending_done(pending.id)
+        try:
+            self.store.delete_pending(pending.id)
+            self._forget_pending_meta(pending.id)
+        except Exception:  # noqa: BLE001
+            logger.warning(LOG_PREFIX + "删除已到点的唤醒失败")
 
     def _pick(self, low: float, high: float) -> float:
         if high <= low:
             return low
         value = float(self.rand(low, high))
         return min(max(value, low), high)
+
+    def _spread_times(self, low: float, high: float, count: int) -> list[float]:
+        """把 count 个随机时刻分桶排在 [low, high] 里，返回升序列表。"""
+        if count <= 1 or high <= low:
+            return [self._pick(low, high)]
+        span = (high - low) / count
+        result: list[float] = []
+        for index in range(count):
+            bucket_low = low + span * index
+            bucket_high = low + span * (index + 1)
+            result.append(self._pick(bucket_low, bucket_high))
+        return sorted(result)
 
     async def _loop(self) -> None:
         try:
@@ -469,7 +634,12 @@ class WakeRuntime:
                     delay = self._next_delay()
                 except Exception:  # noqa: BLE001
                     delay = DEFAULT_TICK_SECONDS
-                await asyncio.sleep(delay)
+                if not self._wakeup.is_set() and delay > 0:
+                    try:
+                        await asyncio.wait_for(self._wakeup.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+                self._wakeup.clear()
                 try:
                     await self.tick()
                 except Exception:  # noqa: BLE001 - 一次出错不能停掉整个定时器
@@ -483,12 +653,18 @@ class WakeRuntime:
             return DEFAULT_TICK_SECONDS
         return max(MIN_TICK_SECONDS, min(DEFAULT_TICK_SECONDS, due - self.clock()))
 
+    def _signal_timer(self) -> None:
+        try:
+            self._wakeup.set()
+        except Exception:  # noqa: BLE001 - 事件循环已经关了
+            pass
+
     # ------------------------------------------------------------ 内部
 
     async def _deliver(self, wake_round: WakeRound) -> bool:
         try:
             return bool(await self.deliver(wake_round))
-        except Exception:  # noqa: BLE001 - 投不出去留未读，下次再提
+        except Exception:  # noqa: BLE001 - 投不出去留未读/待唤醒，下次再提
             logger.warning(LOG_PREFIX + "发起唤醒轮失败")
             return False
 
@@ -517,11 +693,69 @@ class WakeRuntime:
         except Exception:  # noqa: BLE001 - 称呼丢了不影响唤醒本身
             pass
 
-    def _forget_pending_peer(self, pending_id: int) -> None:
+    def _save_pending_times(self, pending_id: int, times: list[float]) -> None:
         try:
-            self.store.delete_meta(f"{PENDING_PEER_PREFIX}{pending_id}")
+            self.store.set_meta(
+                f"{PENDING_TIMES_PREFIX}{pending_id}",
+                json.dumps([float(item) for item in times]),
+            )
+        except Exception:  # noqa: BLE001 - 时刻表丢了还能在区间里重挑
+            pass
+
+    def _load_pending_times(self, pending_id: int) -> list[float] | None:
+        try:
+            raw = self.store.get_meta(f"{PENDING_TIMES_PREFIX}{pending_id}")
+            if not raw:
+                return None
+            values = json.loads(raw)
+            if not isinstance(values, list):
+                return None
+            result = [float(item) for item in values]
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+        return sorted(result)
+
+    def _pending_done(self, pending_id: int) -> bool:
+        try:
+            return self.store.get_meta(
+                f"{PENDING_DONE_PREFIX}{pending_id}"
+            ) == "1"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _mark_pending_done(self, pending_id: int) -> None:
+        try:
+            self.store.set_meta(f"{PENDING_DONE_PREFIX}{pending_id}", "1")
         except Exception:  # noqa: BLE001
             pass
+
+    def _pending_fired(self, pending_id: int, repeat_done: int) -> bool:
+        try:
+            return self.store.get_meta(
+                f"{PENDING_FIRED_PREFIX}{pending_id}"
+            ) == str(int(repeat_done))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _mark_pending_fired(self, pending_id: int, repeat_done: int) -> None:
+        try:
+            self.store.set_meta(
+                f"{PENDING_FIRED_PREFIX}{pending_id}", str(int(repeat_done))
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _forget_pending_meta(self, pending_id: int) -> None:
+        for prefix in (
+            PENDING_PEER_PREFIX,
+            PENDING_TIMES_PREFIX,
+            PENDING_DONE_PREFIX,
+            PENDING_FIRED_PREFIX,
+        ):
+            try:
+                self.store.delete_meta(f"{prefix}{pending_id}")
+            except Exception:  # noqa: BLE001
+                pass
 
     def _record(self, action: str, **kwargs) -> None:
         try:
@@ -551,6 +785,18 @@ def _peer_of(store: StateStore, pending: PendingWake) -> str:
         return saved
     record = store.get_unread(pending.platform_id, pending.umo)
     return record.peer_name if record is not None else ""
+
+
+def _spread_remaining(remaining: list[float], now: float) -> list[float]:
+    """区间已过时把剩余时刻按 REPEAT_GAP_SECONDS 排开，避免一秒连发。"""
+    result: list[float] = []
+    floor = now
+    for value in remaining:
+        if value <= floor:
+            value = floor + REPEAT_GAP_SECONDS
+        result.append(value)
+        floor = value
+    return result
 
 
 def _scheduled_text(note: str) -> str:

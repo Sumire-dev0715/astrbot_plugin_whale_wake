@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 from support import (
     FakeClock,
+    FakeComponent,
     FakeEvent,
     PluginClass,
     make_plugin,
     run,
+    session_lock_manager,
+    start_wake_rounds,
     star_tools,
 )
 
@@ -50,6 +54,71 @@ def test_sleep_until_must_be_in_the_future(tmp_path):
     assert "已经过了" in result
     assert plugin.wake_runtime.is_sleeping() is False
     assert plugin.store.query_actions() == []
+
+
+def test_attachment_only_message_is_backfilled(tmp_path):
+    """纯图片/文件没有文字，也要在历史里留一条，不然 N 条未读对不上。"""
+    plugin = make_plugin(tmp_path)
+    _sleep(plugin)
+    event = FakeEvent(
+        sender_id="123",
+        message_str="",
+        components=[FakeComponent("Image")],
+    )
+
+    run(plugin.gate_blocked(event))
+
+    history = plugin.context.conversation_manager.history(
+        event.unified_msg_origin
+    )
+    assert history == [
+        {"role": "user", "content": [{"type": "text", "text": "[图片]"}]}
+    ]
+    assert plugin.store.list_unread()[0].count == 1
+
+
+def test_text_with_attachment_backfills_both(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _sleep(plugin)
+    event = FakeEvent(
+        sender_id="123",
+        message_str="看看这个",
+        components=[
+            FakeComponent("Plain", "看看这个"),
+            FakeComponent("Image"),
+            FakeComponent("File"),
+        ],
+    )
+
+    run(plugin.gate_blocked(event))
+
+    history = plugin.context.conversation_manager.history(
+        event.unified_msg_origin
+    )
+    assert history[0]["content"] == [
+        {"type": "text", "text": "看看这个"},
+        {"type": "text", "text": "[图片]"},
+        {"type": "text", "text": "[文件]"},
+    ]
+
+
+def test_backfill_waits_for_target_session_lock(tmp_path):
+    """J0 问题 4：补历史必须和目标会话里正在跑的那一轮互斥。"""
+    plugin = make_plugin(tmp_path)
+    _sleep(plugin)
+    event = FakeEvent(sender_id="123", message_str="在吗")
+    umo = event.unified_msg_origin
+
+    async def scenario():
+        task = None
+        async with session_lock_manager.acquire_lock(umo):
+            task = asyncio.create_task(plugin._backfill_sleeping_message(event))
+            await asyncio.sleep(0.02)
+            assert task.done() is False  # 锁在别人手里，补写要等
+        await task
+        assert plugin.context.conversation_manager.history(umo)
+
+    run(scenario())
 
 
 def test_sleep_again_updates_the_wake_time(tmp_path):
@@ -146,6 +215,9 @@ def test_until_wakes_and_runs_unread_sessions_in_order(tmp_path):
     assert committed[0].abm.message_str.startswith("（系统提醒）")
     assert "你刚醒" in committed[0].abm.message_str
     assert "1 条未读" in committed[0].abm.message_str
+    # 投出去不等于真的开跑：等 on_agent_begin 才清未读
+    assert len(plugin.store.list_unread()) == 2
+    run(start_wake_rounds(plugin, committed))
     assert plugin.store.list_unread() == []
     wake_records = [
         record

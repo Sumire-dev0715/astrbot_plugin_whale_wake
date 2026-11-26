@@ -71,6 +71,9 @@ class Filter:
     def after_message_sent(self, **kwargs):
         return lambda func: self._mark(func, "after_message_sent", (), kwargs)
 
+    def on_astrbot_loaded(self, **kwargs):
+        return lambda func: self._mark(func, "on_astrbot_loaded", (), kwargs)
+
     def event_message_type(self, event_message_type, **kwargs):
         return lambda func: self._mark(
             func, "event_message_type", (event_message_type,), kwargs
@@ -147,6 +150,7 @@ def _build_modules() -> None:
 
         created_messages: list = []
         committed_events: list = []
+        create_event_error: Exception | None = None
 
         @staticmethod
         def get_data_dir(plugin_name: str | None = None) -> Path:
@@ -160,6 +164,8 @@ def _build_modules() -> None:
 
         @classmethod
         async def create_event(cls, abm, platform: str = "aiocqhttp", is_wake=True):
+            if cls.create_event_error is not None:
+                raise cls.create_event_error
             cls.committed_events.append(
                 types.SimpleNamespace(abm=abm, platform=platform, is_wake=is_wake)
             )
@@ -168,6 +174,7 @@ def _build_modules() -> None:
         def reset(cls) -> None:
             cls.created_messages.clear()
             cls.committed_events.clear()
+            cls.create_event_error = None
 
     star_mod.Star = Star
     star_mod.Context = Context
@@ -236,11 +243,13 @@ def _build_modules() -> None:
                 self._locks[session_id] = lock
             return lock
 
-    session_lock_mod.session_lock_manager = _LockManager()
+    if not hasattr(session_lock_mod, "session_lock_manager"):
+        session_lock_mod.session_lock_manager = _LockManager()
     utils_mod.session_lock = session_lock_mod
     core_mod.utils = utils_mod
 
     globals()["StarTools"] = StarTools
+    globals()["session_lock_manager"] = session_lock_mod.session_lock_manager
 
 
 def install() -> None:
