@@ -137,14 +137,14 @@ class BlockRecord:
     created_at: float
 
 
-def parse_time(value: str | None, *, end_of_day: bool = False) -> float | None:
+def parse_time(value: str | int | float | None, *, end_of_day: bool = False) -> float | None:
     """把 wake_log 的时间参数转成时间戳；空串表示不限。
 
     接受 ``YYYY-MM-DD``、``YYYY-MM-DD HH:MM[:SS]``、ISO 8601（T 分隔）
-    和秒级时间戳。只写日期时，起始按当天 0 点算，结束按当天最后一秒算。
-    时区用本机时区（与行动记录显示一致）。
+    和秒级时间戳（数字或数字字符串）。只写日期时，起始按当天 0 点算，
+    结束按当天最后一秒算。时区用本机时区（与行动记录显示一致）。
     """
-    text = (value or "").strip()
+    text = str(value).strip() if value is not None else ""
     if not text:
         return None
     if re.fullmatch(r"\d{9,}", text):
@@ -191,7 +191,8 @@ class StateStore:
     # ------------------------------------------------------------ 建库
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=5.0)
+        # 短超时：状态库只在本进程里读写，别让一条外部锁把事件循环拖住
+        conn = sqlite3.connect(self.path, timeout=1.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -216,8 +217,9 @@ class StateStore:
                 if version != SCHEMA_VERSION:
                     raise RuntimeError(
                         "鲸醒状态库的模式版本是 "
-                        f"{row['value']}，插件只支持 {SCHEMA_VERSION}，"
-                        "请换回对应版本的插件或备份后删除状态库。"
+                        f"{row['value']}，插件只支持 {SCHEMA_VERSION}。"
+                        "请换回对应版本的插件；需要降级时先备份状态库，"
+                        "不要直接删库。"
                     )
             conn.commit()
 
@@ -299,7 +301,7 @@ class StateStore:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT 1 FROM blocks WHERE platform_id = ? AND sender_id = ?",
-                (platform_id, sender_id),
+                (str(platform_id or ""), str(sender_id or "")),
             ).fetchone()
         return row is not None
 
@@ -335,10 +337,28 @@ class StateStore:
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "DELETE FROM blocks WHERE platform_id = ? AND sender_id = ?",
-                (platform_id, sender_id),
+                (str(platform_id or ""), str(sender_id or "")),
             )
             conn.commit()
             return cursor.rowcount > 0
+
+    def get_block(self, platform_id: str, sender_id: str) -> BlockRecord | None:
+        """按机器人 + QQ 号取一条拉黑记录；没有时返回 None。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT platform_id, sender_id, peer_name, reason, created_at "
+                "FROM blocks WHERE platform_id = ? AND sender_id = ?",
+                (str(platform_id or ""), str(sender_id or "")),
+            ).fetchone()
+        if row is None:
+            return None
+        return BlockRecord(
+            platform_id=str(row["platform_id"]),
+            sender_id=str(row["sender_id"]),
+            peer_name=str(row["peer_name"]),
+            reason=str(row["reason"]),
+            created_at=float(row["created_at"]),
+        )
 
     def find_blocks_by_name(self, platform_id: str, name: str) -> list[BlockRecord]:
         """按黑名单里的称呼找人；同名可能不止一个。"""
@@ -346,7 +366,7 @@ class StateStore:
             rows = conn.execute(
                 "SELECT platform_id, sender_id, peer_name, reason, created_at "
                 "FROM blocks WHERE platform_id = ? AND peer_name = ?",
-                (platform_id, name),
+                (str(platform_id or ""), str(name or "")),
             ).fetchall()
         return [
             BlockRecord(

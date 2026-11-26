@@ -54,11 +54,13 @@ class FakeEvent:
         name: str = "测试用户",
         message_id: str = "1001",
         group_id: str = "9",
+        platform_name: str = "aiocqhttp",
     ):
         self._platform_id = platform_id
         self._sender_id = sender_id
         self._name = name
         self._private = private
+        self._platform_name = platform_name
         # AstrBot 事件上的 role 由 admins_id 算；门卫不看它，管理员也一样拦
         self.role = "admin" if admin else "member"
         self.unified_msg_origin = umo or (
@@ -73,6 +75,9 @@ class FakeEvent:
 
     def get_platform_id(self):
         return self._platform_id
+
+    def get_platform_name(self):
+        return self._platform_name
 
     def get_sender_id(self):
         return self._sender_id
@@ -149,6 +154,9 @@ def message_text(message) -> str:
     return ""
 
 
+SKIP_REASON_TEXT = "对方说了 AAA 这句原文"
+
+
 def new_run_context(*, with_tool_scaffold: bool = True, sent_text: str = ""):
     """搭一份和 J0 探针同形的本轮消息：system、user，然后工具循环脚手架。
 
@@ -164,9 +172,18 @@ def new_run_context(*, with_tool_scaffold: bool = True, sent_text: str = ""):
     begin = skip.mark_begin(run_context)
     if with_tool_scaffold:
         parts = [StubPart(sent_text)] if sent_text else None
+        tool_calls = [
+            {
+                "id": "call-1",
+                "function": {
+                    "name": "wake_skip",
+                    "arguments": '{"reason": "%s"}' % SKIP_REASON_TEXT,
+                },
+            }
+        ]
         run_context.messages.extend(
             [
-                StubMessage("assistant", parts, tool_calls=[{"id": "call-1"}]),
+                StubMessage("assistant", parts, tool_calls=tool_calls),
                 StubMessage("tool", "（工具结果）", tool_calls=None),
                 StubMessage("user", [StubPart("Stop output.")]),
                 StubMessage("assistant", [StubPart("Output stopped.")]),

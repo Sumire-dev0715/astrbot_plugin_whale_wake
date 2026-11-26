@@ -64,6 +64,9 @@ class Filter:
     def on_waiting_llm_request(self, **kwargs):
         return lambda func: self._mark(func, "on_waiting_llm_request", (), kwargs)
 
+    def after_message_sent(self, **kwargs):
+        return lambda func: self._mark(func, "after_message_sent", (), kwargs)
+
     def event_message_type(self, event_message_type, **kwargs):
         return lambda func: self._mark(
             func, "event_message_type", (event_message_type,), kwargs

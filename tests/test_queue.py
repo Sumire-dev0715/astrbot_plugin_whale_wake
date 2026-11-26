@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
+import types
 
-from support import FakeEvent, make_plugin, run, turn_lock
+from support import (
+    FakeContext,
+    FakeEvent,
+    make_plugin,
+    new_run_context,
+    run,
+    skip,
+    turn_lock,
+)
 
 
 def _events():
@@ -114,11 +124,14 @@ def test_same_event_twice_does_not_deadlock(tmp_path):
         # 同一事件第二次 on_waiting_llm_request：必须立刻放行
         await asyncio.wait_for(plugin.queue_private_turn(event), timeout=0.5)
         elapsed.append(time.monotonic() - began)
+        return len(plugin.turn_lock._holds), plugin.turn_lock._locks["Bot-A"].locked()
 
-    run(scenario())
+    holds, locked = run(scenario())
 
     assert elapsed and elapsed[0] < 0.1
-    assert event.get_extra(turn_lock.TURN_TOKEN_KEY)
+    # 锁按 pipeline task 记；同一 task 第二次直接放行，不会被自己挡住
+    assert holds == 1
+    assert locked
 
 
 def test_different_platforms_run_in_parallel(tmp_path):
@@ -199,4 +212,159 @@ def test_group_message_does_not_take_lock(tmp_path):
     run(plugin.queue_private_turn(group_event))
 
     assert plugin.turn_lock._locks == {}
-    assert group_event.get_extra(turn_lock.TURN_TOKEN_KEY) is None
+    assert plugin.turn_lock._holds == {}
+
+
+def test_copied_event_gets_its_own_turn(tmp_path):
+    """AstrBot 空 mention 用 copy.copy 复用事件；克隆事件必须自己排队。"""
+    plugin = make_plugin(tmp_path)
+    original = FakeEvent(sender_id="1", umo="Bot-A:FriendMessage:1")
+    clone = copy.copy(original)  # 浅拷贝共享 _extras
+    state = {"active": 0, "max": 0}
+
+    async def one_round(event):
+        await plugin.queue_private_turn(event)
+        state["active"] += 1
+        state["max"] = max(state["max"], state["active"])
+        await asyncio.sleep(0.05)
+        state["active"] -= 1
+
+    async def scenario():
+        await asyncio.gather(one_round(original), one_round(clone))
+        await asyncio.sleep(0.02)
+
+    run(scenario())
+
+    assert state["max"] == 1
+    assert not plugin.turn_lock._locks["Bot-A"].locked()
+
+
+def test_release_after_message_does_not_wait_for_session_waiter(tmp_path):
+    """空 mention 的 60 秒会话等待不能占着全局锁（审查问题 2）。"""
+    plugin = make_plugin(tmp_path)
+    holder_event = FakeEvent(sender_id="1", umo="Bot-A:FriendMessage:1")
+    other_event = FakeEvent(sender_id="2", umo="Bot-A:FriendMessage:2")
+    response = types.SimpleNamespace(completion_text="你好", result_chain=None)
+
+    async def turn_then_wait():
+        await plugin.queue_private_turn(holder_event)
+        run_context = types.SimpleNamespace(messages=[])
+        await plugin.rewrite_skip_turn(holder_event, run_context, response)
+        await plugin.release_after_message(holder_event)
+        await asyncio.sleep(0.3)  # 模拟 AstrBot 的 session_waiter(60)
+
+    async def other():
+        await asyncio.sleep(0.05)
+        began = time.monotonic()
+        await plugin.queue_private_turn(other_event)
+        return time.monotonic() - began
+
+    async def scenario():
+        elapsed, _ = await asyncio.gather(other(), turn_then_wait())
+        await asyncio.sleep(0.02)
+        return elapsed
+
+    elapsed = run(scenario())
+
+    assert elapsed < 0.1
+    assert not plugin.turn_lock._locks["Bot-A"].locked()
+
+
+def test_skip_and_empty_response_release_lock_at_agent_done(tmp_path):
+    plugin = make_plugin(tmp_path)
+    empty_event = FakeEvent(sender_id="1")
+    skip_event = FakeEvent(sender_id="2")
+
+    async def scenario():
+        await plugin.queue_private_turn(empty_event)
+        run_context = types.SimpleNamespace(messages=[])
+        # 空回复不会走发送阶段，agent 结束就放锁
+        empty = types.SimpleNamespace(completion_text="", result_chain=None)
+        await plugin.rewrite_skip_turn(empty_event, run_context, empty)
+        assert plugin.turn_lock._locks["Bot-A"].locked() is False
+
+        # 不回也不会发消息，agent 结束就放锁
+        await plugin.queue_private_turn(skip_event)
+        skip_context, begin = new_run_context()
+        skip_event.set_extra(skip.SKIP_BEGIN, begin)
+        skip_event.set_extra(skip.SKIP_FLAG, True)
+        interrupted = types.SimpleNamespace(
+            completion_text="Output stopped.", result_chain=None
+        )
+        await plugin.rewrite_skip_turn(skip_event, skip_context, interrupted)
+        return plugin.turn_lock._locks["Bot-A"].locked()
+
+    assert run(scenario()) is False
+
+
+def test_close_releases_waiting_turns(tmp_path):
+    """热重载/卸载时不能把旧锁留着不放，等锁的事件要能继续。"""
+    plugin = make_plugin(tmp_path)
+    holder_event = FakeEvent(sender_id="1", umo="Bot-A:FriendMessage:1")
+    waiter_event = FakeEvent(sender_id="2", umo="Bot-A:FriendMessage:2")
+
+    async def hold():
+        await plugin.queue_private_turn(holder_event)
+        await asyncio.sleep(1.0)
+
+    async def scenario():
+        holder = asyncio.create_task(hold())
+        await asyncio.sleep(0.02)
+        waiter = asyncio.create_task(plugin.queue_private_turn(waiter_event))
+        await asyncio.sleep(0.02)
+        assert not waiter.done()
+        await plugin.terminate()
+        await asyncio.wait_for(waiter, 0.3)
+        holder.cancel()
+        try:
+            await holder
+        except asyncio.CancelledError:
+            pass
+
+    run(scenario())
+
+
+def test_cancelled_wait_can_retry(tmp_path):
+    """等锁时被取消（AstrBot 会吞掉 CancelledError）后，同一 task 再挂钩要能重新排队。"""
+    plugin = make_plugin(tmp_path)
+    holder_event = FakeEvent(sender_id="1", umo="Bot-A:FriendMessage:1")
+    retry_event = FakeEvent(sender_id="2", umo="Bot-A:FriendMessage:2")
+
+    async def hold():
+        await plugin.queue_private_turn(holder_event)
+        await asyncio.sleep(0.15)
+
+    async def cancelled_then_retry():
+        try:
+            await plugin.queue_private_turn(retry_event)
+            return -1.0
+        except asyncio.CancelledError:
+            pass  # call_event_hook 会吞掉它，事件继续跑
+        began = time.monotonic()
+        await plugin.queue_private_turn(retry_event)
+        return time.monotonic() - began
+
+    async def scenario():
+        holder = asyncio.create_task(hold())
+        await asyncio.sleep(0.02)
+        retry = asyncio.create_task(cancelled_then_retry())
+        await asyncio.sleep(0.02)
+        retry.cancel()
+        elapsed = await retry
+        await holder
+        return elapsed
+
+    elapsed = run(scenario())
+
+    assert 0.03 < elapsed < 0.5
+
+
+def test_runner_type_warning(tmp_path, caplog):
+    """第三方 runner 不走 on_waiting_llm_request，加载时要提醒。"""
+    plugin = make_plugin(tmp_path)
+    plugin.context = FakeContext({"agent_runner": {"runner_type": "dify"}})
+    caplog.set_level(logging.WARNING)
+
+    plugin._check_astrbot_runner()
+
+    assert "第三方 runner" in caplog.text

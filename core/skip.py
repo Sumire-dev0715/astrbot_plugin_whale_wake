@@ -7,16 +7,26 @@ J0 结论（ROUND7-J0-VERIFY.md 问题 1）：工具里置
 “（这次我选择不回）”。这样只调用一次模型、一条消息都不发，历史里留下
 用户消息和标记，已经有的历史原样保留。
 
-模型如果在调用 wake_skip 的同一个响应里带了文字，那段文字会在工具执行
-前先发出去（PLAN 3.13.2 的重跑复核）。这时保留 AstrBot 记下的历史，不再
-追加标记，免得历史与实际不符。
+两处按审查补的：
+
+- 位置不能只记 ``len(messages)``：runner 在 ``on_agent_begin`` 之后马上按
+  上下文策略截断/压缩，并把 ``run_context.messages`` 整个换成更短的列表。
+  这里改为记住本轮最后一条消息（当前用户消息）的对象与指纹，收尾时按
+  对象身份、再按指纹找边界；找不到就返回 unavailable，不乱截。
+- 模型如果在调用 wake_skip 的同一个响应里带了文字，这段文字会在工具执行
+  前先发出去（PLAN 3.13.2 的重跑复核）。这时保留发出的文字，不再追加
+  标记；同时把 AstrBot 的 abort 脚手架（Stop output. / Output stopped.）
+  和 tool_calls 脚手架去掉，免得下一轮重放用户没发过的消息，也免得
+  wake_skip 的 reason 留在历史里。
 
 公开 API 没有导出 ``astrbot.core.agent.message`` 的 Message / TextPart，
-这里不 import 非公开模块：标记消息用本轮已有消息对象的类构造，形状与
+这里不 import 非公开模块：新消息用本轮已有消息对象的类构造，形状与
 AstrBot 自己追加的 assistant 消息一致。
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 SKIP_FLAG = "_whale_skip"
 SKIP_BEGIN = "_whale_skip_begin"
@@ -27,33 +37,74 @@ OUTCOME_KEPT_TEXT = "kept_text"
 OUTCOME_UNAVAILABLE = "unavailable"
 
 
-def mark_begin(run_context) -> tuple[int, int]:
-    """记下本轮开始的位置：运行上下文身份与消息条数。"""
-    return id(run_context), len(run_context.messages)
+@dataclass(frozen=True, eq=False)
+class SkipBegin:
+    """on_agent_begin 时的边界：运行上下文身份、锚点消息与指纹。"""
+
+    run_id: int
+    anchor: object | None
+    anchor_key: tuple[str, str]
+    index: int
+
+
+def mark_begin(run_context) -> SkipBegin:
+    """记下本轮开始的位置；锚点取最后一次消息（当前用户消息）。"""
+    messages = getattr(run_context, "messages", None)
+    messages = messages if isinstance(messages, list) else []
+    anchor = messages[-1] if messages else None
+    return SkipBegin(
+        run_id=id(run_context),
+        anchor=anchor,
+        anchor_key=(str(getattr(anchor, "role", "")), _text_of(anchor)),
+        index=len(messages),
+    )
 
 
 def apply(run_context, begin) -> str:
     """按回不回的标记改写本轮历史，返回 OUTCOME_* 之一。"""
     messages = getattr(run_context, "messages", None)
-    if not isinstance(messages, list):
+    if not isinstance(messages, list) or not isinstance(begin, SkipBegin):
         return OUTCOME_UNAVAILABLE
-    if not isinstance(begin, tuple) or len(begin) != 2:
+    if begin.run_id != id(run_context):
         return OUTCOME_UNAVAILABLE
-    run_id, index = begin
-    if run_id != id(run_context):
-        return OUTCOME_UNAVAILABLE
-    if not isinstance(index, int) or index < 0 or index > len(messages):
+    index = _locate_anchor(messages, begin)
+    if index is None:
         return OUTCOME_UNAVAILABLE
 
     tail = list(messages[index:])
-    if _assistant_text_sent(tail):
+    sent_texts = _sent_assistant_texts(tail)
+    if sent_texts:
+        # 文字已经发出去了：保留文字，去掉 abort 脚手架和 tool_calls
+        cleaned = _build_assistant("\n".join(sent_texts), tail)
+        if cleaned is None:
+            return OUTCOME_UNAVAILABLE
+        messages[:] = messages[:index]
+        messages.append(cleaned)
         return OUTCOME_KEPT_TEXT
-    marker = _build_marker(tail or messages)
+
+    marker = _build_assistant(SKIP_MARKER, tail or messages)
     if marker is None:
         return OUTCOME_UNAVAILABLE
     messages[:] = messages[:index]
     messages.append(marker)
     return OUTCOME_REWRITTEN
+
+
+def _locate_anchor(messages: list, begin: SkipBegin) -> int | None:
+    """找本轮边界：先按对象身份，压缩重建过就按角色 + 文字指纹。"""
+    if begin.anchor is not None:
+        for position in range(len(messages) - 1, -1, -1):
+            if messages[position] is begin.anchor:
+                return position + 1
+    if begin.anchor_key[0] or begin.anchor_key[1]:
+        for position in range(len(messages) - 1, -1, -1):
+            message = messages[position]
+            if (
+                str(getattr(message, "role", "")),
+                _text_of(message),
+            ) == begin.anchor_key:
+                return position + 1
+    return None
 
 
 def _text_of(message) -> str:
@@ -68,27 +119,35 @@ def _text_of(message) -> str:
     return ""
 
 
-def _assistant_text_sent(tail: list) -> bool:
-    """本轮在调用 wake_skip 之前是否已经说过话。
-
-    AstrBot 在工具执行前就发出了同一个响应里的文字（先 yield llm_result，
-    再执行工具），并把这段文字记进 assistant(tool_calls) 消息。工具循环
-    结束时 AstrBot 还会在末尾补两条“用户打断”脚手架（Stop output. /
-    Output stopped.），它们不算她说过的话，先去掉再看。
-    """
+def _dropped_scaffold(tail: list) -> list:
+    """去掉 AstrBot abort 收尾追加的“用户打断 / Output stopped.”两条消息。"""
     body = tail
     if len(body) >= 2:
         roles = [getattr(message, "role", "") for message in body[-2:]]
         if roles == ["user", "assistant"]:
             body = body[:-2]
-    return any(
-        getattr(message, "role", "") == "assistant" and _text_of(message)
-        for message in body
-    )
+    return body
 
 
-def _build_marker(sample: list):
-    """用运行时已有消息的类构造一条 assistant 标记消息。
+def _sent_assistant_texts(tail: list) -> list[str]:
+    """本轮在调用 wake_skip 之前已经说出口的文字。
+
+    AstrBot 在工具执行前就发出了同一个响应里的文字（先 yield llm_result，
+    再执行工具），并把这段文字记进 assistant(tool_calls) 消息。工具循环
+    结束时 AstrBot 还会在末尾补两条“用户打断”脚手架，它们不算她说过的话。
+    """
+    texts: list[str] = []
+    for message in _dropped_scaffold(tail):
+        if getattr(message, "role", "") != "assistant":
+            continue
+        text = _text_of(message)
+        if text:
+            texts.append(text)
+    return texts
+
+
+def _build_assistant(text: str, sample: list):
+    """用运行时已有消息的类构造一条干净的 assistant 消息。
 
     优先复用内容块（TextPart）的类，让新消息与正常 assistant 历史同形；
     拿不到内容块时退回字符串 content。
@@ -102,12 +161,12 @@ def _build_marker(sample: list):
                 try:
                     return type(message)(
                         role="assistant",
-                        content=[type(part)(text=SKIP_MARKER)],
+                        content=[type(part)(text=text)],
                     )
                 except Exception:  # noqa: BLE001 - 换下一种样本继续试
                     continue
         try:
-            return type(message)(role="assistant", content=SKIP_MARKER)
+            return type(message)(role="assistant", content=text)
         except Exception:  # noqa: BLE001 - 不是能当 assistant 用的消息类
             continue
     return None

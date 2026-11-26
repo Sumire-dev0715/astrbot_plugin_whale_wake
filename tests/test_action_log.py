@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
+
+import pytest
 
 from support import FakeEvent, StubMessage, StubPart, make_plugin, run, store
 
@@ -194,3 +197,92 @@ def test_tools_refuse_group_chat(tmp_path):
     assert "私聊" in run(plugin.wake_unblock(group_event, "123"))
     assert "私聊" in run(plugin.wake_log(group_event))
     assert plugin.store.query_actions() == []
+
+
+def test_block_and_unblock_actions_name_the_blocked_person(tmp_path):
+    """按 QQ 拉黑别人时，行动记录不能把当前对话者写成被拉黑对象。"""
+    plugin = make_plugin(tmp_path)
+    current = FakeEvent(sender_id="999", name="当前人")
+    run(plugin.wake_block(current, "123", "骚扰"))
+    run(plugin.wake_unblock(current, "123"))
+
+    records = plugin.store.query_actions()
+    assert [record.action for record in records] == ["unblock", "block"]
+    for record in records:
+        assert record.target == "123"
+        assert record.peer_name == ""  # 只在别的会话按 QQ 操作，不知道对方名字
+    assert "当前人" not in {record.peer_name for record in records}
+
+
+def test_unblock_action_uses_stored_blocked_name(tmp_path):
+    plugin = make_plugin(tmp_path)
+    run(plugin.wake_block(FakeEvent(sender_id="123", name="小林"), "", ""))
+    run(plugin.wake_unblock(FakeEvent(sender_id="999", name="另一个人"), "小林"))
+
+    unblock = plugin.store.query_actions()[0]
+    assert unblock.action == "unblock"
+    assert unblock.peer_name == "小林"
+    assert unblock.target == "123"
+
+
+def test_numeric_time_arguments(tmp_path):
+    plugin = make_plugin(tmp_path)
+    plugin.store.record_action(
+        store.ACTION_SKIP, ts=1_700_000_050.0, umo="Bot-A:FriendMessage:1", peer_name="甲"
+    )
+
+    text = run(plugin.wake_log(FakeEvent(), 1_700_000_000, 1_700_000_100))
+
+    assert "甲" in text
+    assert store.parse_time(1_700_000_000) == 1_700_000_000.0
+
+
+def test_action_log_failures_do_not_break_the_turn(tmp_path, caplog):
+    plugin = make_plugin(tmp_path)
+    event = FakeEvent()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    plugin.store.record_action = boom
+    caplog.set_level(logging.WARNING)
+
+    assert "已记录" in run(plugin.wake_skip(event, "x"))
+    assert event.get_extra("agent_stop_requested") is True
+    assert "行动记录写入失败" in caplog.text
+
+    plugin.store.query_actions = boom
+    assert "读不出来" in run(plugin.wake_log(event))
+
+    plugin.store.add_block = boom
+    assert "写不进去" in run(plugin.wake_block(event, "", ""))
+
+
+def test_schema_version_mismatch_keeps_data(tmp_path):
+    """版本对不上时拒绝加载，但不改库、不删行动记录。"""
+    plugin = make_plugin(tmp_path)
+    plugin.store.record_action(
+        store.ACTION_SKIP, ts=time.time(), umo="Bot-A:FriendMessage:1", peer_name="甲"
+    )
+    db_path = plugin.data_dir / "whale_wake.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(RuntimeError) as excinfo:
+        store.StateStore(db_path).init()
+    assert "备份" in str(excinfo.value)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0]
+        version = conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 1
+    assert version == "99"

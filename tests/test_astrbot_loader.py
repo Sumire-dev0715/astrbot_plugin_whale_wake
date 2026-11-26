@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 IMAGE = "astrbot:4.29.4-dev"
 
 DRIVER = r"""
+import asyncio
 import json
 import logging
 import sys
@@ -53,7 +55,7 @@ class FakeContext:
         return {"provider_settings": {}}
 
 
-main_module.WhaleWakePlugin(FakeContext(), {})
+plugin = main_module.WhaleWakePlugin(FakeContext(), {})
 
 from astrbot.core.agent.message import Message, TextPart  # noqa: E402
 from astrbot.core.provider.register import llm_tools  # noqa: E402
@@ -65,10 +67,18 @@ from astrbot.core.star.star_handler import (  # noqa: E402
     star_handlers_registry,
 )
 
+import astrbot.builtin_stars.astrbot.main as builtin_main  # noqa: E402,F401
 import astrbot_plugin_whale_wake.core.skip as skip_module  # noqa: E402
 
+REASON = "对方说了 AAA 这句原文"
 TOOL_CALL = [
-    {"id": "call-1", "function": {"name": "wake_skip", "arguments": "{}"}}
+    {
+        "id": "call-1",
+        "function": {
+            "name": "wake_skip",
+            "arguments": json.dumps({"reason": REASON}, ensure_ascii=False),
+        },
+    }
 ]
 
 
@@ -95,11 +105,71 @@ def make_run_context(sent_text=""):
     return context, begin
 
 
+def scaffold():
+    return [
+        Message(role="assistant", content=None, tool_calls=TOOL_CALL),
+        Message(role="tool", content="已执行", tool_call_id="call-1"),
+        Message(role="user", content=[TextPart(text="Stop output.")]),
+        Message(role="assistant", content=[TextPart(text="Output stopped.")]),
+    ]
+
+
 rewritten, rewritten_begin = make_run_context()
 rewritten_outcome = skip_module.apply(rewritten, rewritten_begin)
 
 kept, kept_begin = make_run_context("已经说出口的话")
 kept_outcome = skip_module.apply(kept, kept_begin)
+kept_dump = json.dumps(
+    [message.model_dump() for message in kept.messages], ensure_ascii=False
+)
+
+# on_agent_begin 之后 AstrBot 会按上下文策略整段替换 messages：按同一个
+# 当前用户消息对象重新定位边界
+compressed = types.SimpleNamespace(
+    messages=[
+        Message(role="system", content="测试人设"),
+        Message(role="user", content=[TextPart(text="旧消息")]),
+        Message(role="assistant", content=[TextPart(text="旧回复")]),
+        Message(role="user", content=[TextPart(text="你好")]),
+    ]
+)
+compressed_begin = skip_module.mark_begin(compressed)
+anchor = compressed.messages[-1]
+compressed.messages = [compressed.messages[0], anchor] + scaffold()
+compressed_outcome = skip_module.apply(compressed, compressed_begin)
+
+
+class HookEvent:
+    def __init__(self):
+        self._extras = {}
+
+    def get_extra(self, key=None, default=None):
+        if key is None:
+            return dict(self._extras)
+        return self._extras.get(key, default)
+
+    def set_extra(self, key, value):
+        self._extras[key] = value
+
+    def is_private_chat(self):
+        return True
+
+    def get_platform_name(self):
+        return "aiocqhttp"
+
+
+hook_context = types.SimpleNamespace(
+    messages=[
+        Message(role="system", content="测试人设"),
+        Message(role="user", content=[TextPart(text="你好")]),
+    ]
+)
+hook_event = HookEvent()
+# 走真实的 on_agent_begin 钩子记位置，再走 on_agent_done 改写
+asyncio.run(plugin.remember_turn_start(hook_event, hook_context))
+hook_context.messages.extend(scaffold())
+hook_event.set_extra(skip_module.SKIP_FLAG, True)
+asyncio.run(plugin.rewrite_skip_turn(hook_event, hook_context, None))
 
 ours = [
     handler
@@ -110,6 +180,11 @@ gate = next(handler for handler in ours if handler.handler_name == "gate_blocked
 gate_filters = [
     item for item in gate.event_filters if isinstance(item, EventMessageTypeFilter)
 ]
+builtin = next(
+    handler
+    for handler in star_handlers_registry.star_handlers_map.values()
+    if handler.handler_name == "handle_empty_mention"
+)
 
 print(
     "LOAD_JSON "
@@ -126,12 +201,20 @@ print(
                     == EventMessageType.PRIVATE_MESSAGE
                 ),
             },
+            "builtin_priority": builtin.extras_configs.get("priority"),
             "skip": {
                 "rewritten": rewritten_outcome,
                 "rewritten_roles": [m.role for m in rewritten.messages],
                 "marker": rewritten.messages[-1].model_dump(),
                 "kept": kept_outcome,
-                "kept_len": len(kept.messages),
+                "kept_roles": [m.role for m in kept.messages],
+                "kept_text": kept.messages[-1].content[0].text,
+                "kept_has_reason": REASON in kept_dump,
+                "kept_has_tool_calls": any(m.tool_calls for m in kept.messages),
+                "compressed": compressed_outcome,
+                "compressed_roles": [m.role for m in compressed.messages],
+                "hook_roles": [m.role for m in hook_context.messages],
+                "hook_marker": hook_context.messages[-1].model_dump(),
             },
         }
     )
@@ -143,6 +226,7 @@ EXPECTED_HOOKS = [
     "gate_blocked",
     "inject_private_guidance",
     "queue_private_turn",
+    "release_after_message",
     "remember_turn_start",
     "rewrite_skip_turn",
     "wake_block",
@@ -201,7 +285,10 @@ def test_astrbot_loads_plugin_and_registers_four_tools():
     assert payload["tools"] == EXPECTED
     assert payload["loaded"] is True
     assert payload["hooks"] == EXPECTED_HOOKS
-    assert payload["gate"] == {"priority": 200, "private": True}
+    # 门卫必须排在 AstrBot 内置的空 mention 处理器前面
+    assert payload["gate"] == {"priority": sys.maxsize, "private": True}
+    assert payload["gate"]["priority"] > payload["builtin_priority"]
+    assert payload["builtin_priority"] == sys.maxsize - 1
     # 不回的历史改写用真实的 Message / TextPart 跑一遍
     assert payload["skip"]["rewritten"] == "rewritten"
     assert payload["skip"]["rewritten_roles"] == ["system", "user", "assistant"]
@@ -209,5 +296,18 @@ def test_astrbot_loads_plugin_and_registers_four_tools():
         "role": "assistant",
         "content": [{"type": "text", "text": "（这次我选择不回）"}],
     }
+    # 已经说出文字：保留文字，去掉 abort 脚手架、tool_calls 和 reason
     assert payload["skip"]["kept"] == "kept_text"
-    assert payload["skip"]["kept_len"] == 6
+    assert payload["skip"]["kept_roles"] == ["system", "user", "assistant"]
+    assert payload["skip"]["kept_text"] == "已经说出口的话"
+    assert payload["skip"]["kept_has_reason"] is False
+    assert payload["skip"]["kept_has_tool_calls"] is False
+    # 压缩替换 messages 后仍按当前用户消息找到边界
+    assert payload["skip"]["compressed"] == "rewritten"
+    assert payload["skip"]["compressed_roles"] == ["system", "user", "assistant"]
+    # 真实的 on_agent_done 钩子走一遍
+    assert payload["skip"]["hook_roles"] == ["system", "user", "assistant"]
+    assert payload["skip"]["hook_marker"] == {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "（这次我选择不回）"}],
+    }

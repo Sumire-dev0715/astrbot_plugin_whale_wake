@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import logging
+import sys
+
 from scripts.astrbot_stub import Filter
-from support import FakeEvent, PluginClass, make_plugin, run
+from support import FakeContext, FakeEvent, PluginClass, make_plugin, run
 
 
-def test_gate_registered_as_private_priority_200():
-    """J0：必须用 PRIVATE_MESSAGE 监听器 + priority=200，否则指令会先执行。"""
+def test_gate_registered_private_above_core_empty_mention():
+    """门卫要比 AstrBot 的空 mention 处理器（maxsize - 1）和指令都早。
+
+    J0 的 priority=200 只能压过指令；只发一个唤醒前缀时，内置的
+    handle_empty_mention 在 200 之前 yield ProviderRequest 并跑模型，
+    所以门卫必须排到 maxsize。
+    """
     records = [
         item
         for item in PluginClass.gate_blocked.__astrbot_filters__
@@ -15,7 +23,7 @@ def test_gate_registered_as_private_priority_200():
     ]
     assert len(records) == 1
     assert records[0]["args"] == (Filter.EventMessageType.PRIVATE_MESSAGE,)
-    assert records[0]["kwargs"].get("priority") == 200
+    assert records[0]["kwargs"].get("priority") == sys.maxsize
 
 
 def test_gate_stops_blocked_private_message(tmp_path):
@@ -152,3 +160,88 @@ def test_no_unblock_command_in_chat(tmp_path):
     ]
     assert commands == []
     assert PluginClass.wake_unblock.__astrbot_llm_tool__ == "wake_unblock"
+
+
+def test_blocked_message_does_not_reach_command_handler(tmp_path):
+    """AstrBot 在每个 handler 前检查 is_stopped；门卫停掉后指令不会执行。"""
+    plugin = make_plugin(tmp_path)
+    run(plugin.wake_block(FakeEvent(sender_id="123"), "", "骚扰"))
+    calls: list[str] = []
+
+    async def command_handler():
+        calls.append("command")
+
+    async def dispatch(event):
+        for step in (plugin.gate_blocked, command_handler):
+            if event.is_stopped():
+                break
+            if step is command_handler:
+                await step()
+            else:
+                await step(event)
+
+    blocked = FakeEvent(sender_id="123")
+    run(dispatch(blocked))
+    assert blocked.is_stopped()
+    assert calls == []
+
+    allowed = FakeEvent(sender_id="456")
+    run(dispatch(allowed))
+    assert not allowed.is_stopped()
+    assert calls == ["command"]
+
+
+def test_gate_fails_open_when_blacklist_cannot_be_read(tmp_path, caplog):
+    plugin = make_plugin(tmp_path)
+    event = FakeEvent(sender_id="123")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    plugin.store.is_blocked = boom
+    caplog.set_level(logging.WARNING)
+
+    run(plugin.gate_blocked(event))
+
+    assert not event.is_stopped()  # 状态库坏了也不能把消息丢掉
+    assert "黑名单" in caplog.text
+
+
+def test_cron_events_are_not_handled_or_recorded(tmp_path):
+    """cron 合成事件虽然也算私聊，但鲸醒一律放行、不记账。"""
+    plugin = make_plugin(tmp_path)
+    cron = FakeEvent(platform_name="cron", private=True)
+
+    assert "cron" in run(plugin.wake_skip(cron, "x"))
+    assert "cron" in run(plugin.wake_block(cron, "123", "x"))
+    assert "cron" in run(plugin.wake_unblock(cron, "123"))
+    assert "cron" in run(plugin.wake_log(cron))
+    assert plugin.store.query_actions() == []
+    assert plugin.store.is_blocked("Bot-A", "123") is False
+
+    # 被拉黑的人由 cron 代跑时，门卫也放行
+    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    cron_blocked = FakeEvent(platform_name="cron", sender_id="123")
+    run(plugin.gate_blocked(cron_blocked))
+    assert not cron_blocked.is_stopped()
+
+
+def test_numeric_targets_do_not_raise(tmp_path):
+    plugin = make_plugin(tmp_path)
+    owner = FakeEvent(sender_id="999", name="当前人")
+
+    assert "已拉黑" in run(plugin.wake_block(owner, 123, ""))
+    assert plugin.store.is_blocked("Bot-A", "123")
+    assert "已解除" in run(plugin.wake_unblock(owner, 123))
+    assert plugin.store.is_blocked("Bot-A", "123") is False
+
+
+def test_blocking_admin_logs_warning(tmp_path, caplog):
+    """管理页解封入口还没做；拉黑管理员要留一条 warning，部署前能看到。"""
+    plugin = make_plugin(tmp_path)
+    plugin.context = FakeContext({"admins_id": ["123"]})
+    caplog.set_level(logging.WARNING)
+
+    assert "已拉黑" in run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+
+    assert "管理员" in caplog.text
