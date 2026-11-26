@@ -1,0 +1,140 @@
+"""鲸醒提示词与工具说明的体积（PLAN 3.13.1）。
+
+统计模型每轮实际看到的固定文本：
+
+- ``core/prompts.py`` 的鲸醒说明；
+- 每个 LLM 工具的名字、AstrBot 实际发送的完整 description（短描述与长
+  描述），以及参数说明（口径同 AstrBot 4.29.4 的 ``register_llm_tool``）。
+
+``total`` = 说明 + 全部工具声明，上限 1200 字；超出时脚本返回 1。
+
+用法：
+    python scripts/prompt_sizes.py --json
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import re
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import astrbot_stub  # noqa: E402
+
+LIMIT = 1200
+
+_ARGS_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*:\s*(.*)$")
+_TYPE_MAP = {"string": "string", "int": "integer", "bool": "boolean", "float": "number"}
+
+
+def tool_description(doc: str) -> str:
+    """AstrBot 取工具 description 的口径：Args 之前的全部正文。"""
+    text = inspect.cleandoc(doc or "")
+    return text.split("Args:", 1)[0].strip()
+
+
+def tool_schema(func) -> dict:
+    """按 AstrBot register_llm_tool 的口径还原 OpenAI 工具声明。"""
+    doc = inspect.cleandoc(func.__doc__ or "")
+    properties: dict[str, dict] = {}
+    in_args = False
+    for line in doc.splitlines():
+        stripped = line.strip()
+        if stripped == "Args:":
+            in_args = True
+            continue
+        if not in_args:
+            continue
+        match = _ARGS_LINE.match(line)
+        if not match:
+            continue
+        name, type_name, arg_desc = match.groups()
+        properties[name] = {
+            "type": _TYPE_MAP.get(type_name, type_name),
+            "description": arg_desc.strip(),
+        }
+    return {
+        "type": "function",
+        "function": {
+            "name": func.__astrbot_llm_tool__,
+            "description": tool_description(doc),
+            "parameters": {"type": "object", "properties": properties},
+        },
+    }
+
+
+def _tool_docs(plugin_cls) -> dict[str, dict]:
+    """工具名 -> 名字/描述/参数说明的字数。"""
+    result: dict[str, dict] = {}
+    for value in vars(plugin_cls).values():
+        name = getattr(value, "__astrbot_llm_tool__", None)
+        if not name:
+            continue
+        schema = tool_schema(value)["function"]
+        params = sum(
+            len(item.get("description") or "")
+            for item in schema["parameters"]["properties"].values()
+        )
+        result[name] = {
+            "name": len(name),
+            "description": len(schema["description"]),
+            "parameters": params,
+        }
+    return result
+
+
+def collect_sizes(*, plugin_cls=None) -> dict:
+    """测量提示词与工具说明的体积；不传插件类时从仓库里导入。"""
+    if plugin_cls is None:
+        _module, plugin_cls = astrbot_stub.load_plugin(REPO_ROOT)
+    prompts = astrbot_stub.import_core("prompts")
+
+    guidance = prompts.guidance()
+    tools = _tool_docs(plugin_cls)
+    tool_total = sum(sum(item.values()) for item in tools.values())
+    total = len(guidance) + tool_total
+    return {
+        "guidance": len(guidance),
+        "tools": tools,
+        "tool_total": tool_total,
+        "total": total,
+        "within_limit": total <= LIMIT,
+        "limit": LIMIT,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="测量鲸醒提示词与工具说明的体积")
+    parser.add_argument("--json", action="store_true", help="输出 JSON")
+    args = parser.parse_args(argv)
+    sizes = collect_sizes()
+    if args.json:
+        print(
+            json.dumps(
+                {"total": sizes["total"], "within_limit": sizes["within_limit"]},
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"鲸醒说明：{sizes['guidance']} 字")
+        for name, item in sizes["tools"].items():
+            print(
+                f"工具 {name}：{item['description']} 字"
+                f"（名字 {item['name']} 字，参数说明 {item['parameters']} 字）"
+            )
+        print(f"工具合计：{sizes['tool_total']} 字")
+        print(
+            f"总计：{sizes['total']} 字（上限 {sizes['limit']}，"
+            f"{'通过' if sizes['within_limit'] else '超出'}）"
+        )
+    return 0 if sizes["within_limit"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

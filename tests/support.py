@@ -1,0 +1,175 @@
+"""测试用的最小 AstrBot 替身与插件工厂。
+
+用真实的事件循环驱动 main.py 的钩子与工具方法，行动记录、拉黑等全部
+落在临时目录的合成数据上。这里只补插件实际用到的公开接口，不
+monkey-patch 生产代码。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import types
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts import astrbot_stub  # noqa: E402
+
+main, PluginClass = astrbot_stub.load_plugin(ROOT)
+store = astrbot_stub.import_core("store")
+skip = astrbot_stub.import_core("skip")
+turn_lock = astrbot_stub.import_core("turn_lock")
+prompts = astrbot_stub.import_core("prompts")
+
+
+class FakeContext:
+    """只提供插件读 AstrBot 全局配置用的 get_config。"""
+
+    def __init__(self, config: dict | None = None):
+        self._config = config or {}
+
+    def get_config(self, umo: str | None = None):
+        return self._config
+
+
+class FakeMessageObj:
+    def __init__(self, message_id: str = "1001"):
+        self.message_id = message_id
+
+
+class FakeEvent:
+    """一个私聊/群聊事件的替身。"""
+
+    def __init__(
+        self,
+        platform_id: str = "Bot-A",
+        sender_id: str = "123",
+        umo: str | None = None,
+        *,
+        private: bool = True,
+        admin: bool = False,
+        name: str = "测试用户",
+        message_id: str = "1001",
+        group_id: str = "9",
+    ):
+        self._platform_id = platform_id
+        self._sender_id = sender_id
+        self._name = name
+        self._private = private
+        # AstrBot 事件上的 role 由 admins_id 算；门卫不看它，管理员也一样拦
+        self.role = "admin" if admin else "member"
+        self.unified_msg_origin = umo or (
+            f"{platform_id}:FriendMessage:{sender_id}"
+            if private
+            else f"{platform_id}:GroupMessage:{group_id}"
+        )
+        self.message_obj = FakeMessageObj(message_id)
+        self._extras: dict = {}
+        self._stopped = False
+        self.sent: list = []
+
+    def get_platform_id(self):
+        return self._platform_id
+
+    def get_sender_id(self):
+        return self._sender_id
+
+    def get_sender_name(self):
+        return self._name
+
+    def is_private_chat(self):
+        return self._private
+
+    def get_message_type(self):
+        return "private" if self._private else "group"
+
+    def get_extra(self, key=None, default=None):
+        if key is None:
+            return dict(self._extras)
+        return self._extras.get(key, default)
+
+    def set_extra(self, key, value):
+        self._extras[key] = value
+
+    def stop_event(self):
+        self._stopped = True
+
+    def is_stopped(self):
+        return self._stopped
+
+    async def send(self, chain):
+        self.sent.append(chain)
+
+
+class StubPart:
+    """模仿 AstrBot 的 TextPart：只有 text 字段。"""
+
+    def __init__(self, text: str = ""):
+        self.text = text
+
+
+class StubMessage:
+    """模仿 AstrBot 的 Message：role / content / tool_calls。"""
+
+    def __init__(self, role: str, content=None, tool_calls=None):
+        self.role = role
+        self.content = content
+        self.tool_calls = tool_calls
+
+
+class FakeRequest:
+    def __init__(self, system_prompt: str = ""):
+        self.system_prompt = system_prompt
+        self.extra_user_content_parts: list = []
+
+
+def make_plugin(tmp_path: Path, **config) -> PluginClass:
+    """搭一个插件实例：绕过 __init__ 的数据目录解析，其余照常建库。"""
+    plugin = object.__new__(PluginClass)
+    plugin.context = FakeContext()
+    plugin.config = config
+    plugin._init_state(tmp_path)
+    return plugin
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def message_text(message) -> str:
+    """把 StubMessage 的 content 摊平成文字，便于断言历史内容。"""
+    content = message.content
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(getattr(part, "text", "") or "" for part in content)
+    return ""
+
+
+def new_run_context(*, with_tool_scaffold: bool = True, sent_text: str = ""):
+    """搭一份和 J0 探针同形的本轮消息：system、user，然后工具循环脚手架。
+
+    返回 (run_context, begin_index)。begin_index 对应真实流程里
+    on_agent_begin 被调用时的位置（system + user）。
+    """
+    run_context = types.SimpleNamespace(
+        messages=[
+            StubMessage("system", "你是测试用的人设"),
+            StubMessage("user", [StubPart("你好")]),
+        ]
+    )
+    begin = skip.mark_begin(run_context)
+    if with_tool_scaffold:
+        parts = [StubPart(sent_text)] if sent_text else None
+        run_context.messages.extend(
+            [
+                StubMessage("assistant", parts, tool_calls=[{"id": "call-1"}]),
+                StubMessage("tool", "（工具结果）", tool_calls=None),
+                StubMessage("user", [StubPart("Stop output.")]),
+                StubMessage("assistant", [StubPart("Output stopped.")]),
+            ]
+        )
+    return run_context, begin

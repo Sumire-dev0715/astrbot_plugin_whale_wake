@@ -1,0 +1,31 @@
+{
+  "wake": {
+    "type": "object",
+    "description": "鲸醒",
+    "hint": "下面两项控制私聊全局排队：同一个机器人的所有私聊回合一次只跑一个，其余的排队。",
+    "items": {
+      "global_wait_timeout": {
+        "description": "排队等待上限（秒）",
+        "type": "int",
+        "hint": "同一时间只跑一轮，其余消息排队。等待超过这么多秒就先放行，并在日志里记一条 warning，避免一条卡住的请求堵住所有消息。",
+        "default": 120,
+        "slider": {
+          "min": 10,
+          "max": 600,
+          "step": 10
+        }
+      },
+      "global_lease": {
+        "description": "单轮租约（秒）",
+        "type": "int",
+        "hint": "一轮跑得太久时，超出租约就先放锁让后面的消息进来，并记一条 warning。默认 600 秒，只作为模型卡死时的兜底。",
+        "default": 600,
+        "slider": {
+          "min": 60,
+          "max": 3600,
+          "step": 60
+        }
+      }
+    }
+  }
+}
