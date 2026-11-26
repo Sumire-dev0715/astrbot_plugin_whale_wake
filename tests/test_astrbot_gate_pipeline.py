@@ -216,11 +216,13 @@ def test_gate_runs_before_commands_and_empty_mention():
 
     blocked_command = payload["blocked_command"]
     assert blocked_command["stopped"] is True
+    assert "probe_command" in blocked_command["activated"]
     assert blocked_command["command_runs"] == 0  # 指令不执行
     assert blocked_command["activated"][0] == "gate_blocked"
 
     blocked_empty = payload["blocked_empty"]
     assert blocked_empty["stopped"] is True
+    assert "handle_empty_mention" in blocked_empty["activated"]
     assert blocked_empty["activated"][0] == "gate_blocked"
     # 内置空 mention 处理器没机会 yield ProviderRequest，也就不会跑模型
     assert "ProviderRequest" not in blocked_empty["yielded"]
