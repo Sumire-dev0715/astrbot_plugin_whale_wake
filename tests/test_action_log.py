@@ -29,6 +29,10 @@ def test_schema_covers_all_state_and_version(tmp_path):
         version = conn.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'"
         ).fetchone()[0]
+        columns = {
+            table: {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for table in ("pending_wakes", "unread", "send_streaks", "blocks")
+        }
     finally:
         conn.close()
     assert {
@@ -40,6 +44,32 @@ def test_schema_covers_all_state_and_version(tmp_path):
         "send_streaks",
     } <= tables
     assert version == str(store.SCHEMA_VERSION)
+    # 后面两项（睡眠/唤醒、发给别的私聊）要用的列先留好
+    assert {
+        "platform_id",
+        "umo",
+        "kind",
+        "due_at",
+        "window_end",
+        "repeat_total",
+        "repeat_done",
+        "note",
+        "created_at",
+    } <= columns["pending_wakes"]
+    assert {
+        "platform_id",
+        "umo",
+        "peer_name",
+        "count",
+        "first_at",
+        "last_at",
+    } <= columns["unread"]
+    assert {"platform_id", "umo", "streak", "last_sent_at"} <= columns[
+        "send_streaks"
+    ]
+    assert {"platform_id", "sender_id", "peer_name", "reason", "created_at"} <= (
+        columns["blocks"]
+    )
 
 
 def test_actions_table_has_no_content_columns(tmp_path):
