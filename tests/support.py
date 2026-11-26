@@ -25,6 +25,7 @@ skip = astrbot_stub.import_core("skip")
 turn_lock = astrbot_stub.import_core("turn_lock")
 prompts = astrbot_stub.import_core("prompts")
 wake = astrbot_stub.import_core("wake")
+segmentation = astrbot_stub.import_core("segmentation")
 star_tools = astrbot_stub.StarTools
 session_lock_manager = astrbot_stub.session_lock_manager
 
