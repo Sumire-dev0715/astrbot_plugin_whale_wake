@@ -19,6 +19,8 @@ import logging
 import sys
 import tempfile
 import types
+import weakref
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 # 插件在测试进程里的包名；与仓库目录解耦，main.py 的相对导入照常工作。
@@ -238,17 +240,35 @@ def _build_modules() -> None:
         sys.modules["astrbot.core.utils.session_lock"] = session_lock_mod
 
     class _LockManager:
-        """按会话给一把 asyncio.Lock，行为和 J0 描述的 session_lock_manager 一致。"""
+        """按会话给一把 asyncio.Lock。
+
+        和真实 AstrBot 4.29.4 一样，``acquire_lock`` 是 ``@asynccontextmanager``
+        而不是返回 ``asyncio.Lock``：这样 ``lock.acquire()`` 这类错误用法在
+        测试里同样会失败，不会出现替身比真实接口宽松的问题。
+        """
 
         def __init__(self):
-            self._locks: dict = {}
+            # 和真实 SessionLockManager 一样按事件循环隔离：测试里每个
+            # asyncio.run() 都是一个新循环，不能把旧循环的 Lock 带过来。
+            self._loops: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
-        def acquire_lock(self, session_id: str):
-            lock = self._locks.get(session_id)
+        def _locks_for_loop(self) -> dict:
+            loop = asyncio.get_running_loop()
+            locks = self._loops.get(loop)
+            if locks is None:
+                locks = {}
+                self._loops[loop] = locks
+            return locks
+
+        @asynccontextmanager
+        async def acquire_lock(self, session_id: str):
+            locks = self._locks_for_loop()
+            lock = locks.get(session_id)
             if lock is None:
                 lock = asyncio.Lock()
-                self._locks[session_id] = lock
-            return lock
+                locks[session_id] = lock
+            async with lock:
+                yield
 
     if not hasattr(session_lock_mod, "session_lock_manager"):
         session_lock_mod.session_lock_manager = _LockManager()

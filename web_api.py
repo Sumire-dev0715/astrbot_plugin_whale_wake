@@ -11,6 +11,13 @@
     - 行动记录只含动作、会话、对方称呼/目标与原因，没有消息正文与记忆正文。
 
 AstrBot 更早的版本没有 register_web_api，这里静默跳过注册，聊天功能照常。
+
+关于卸载清理：AstrBot 4.29.4 的 ``register_web_api`` 会按
+``route + methods`` 替换同一条路由，但没有公开的注销接口。插件卸载/重载时
+这里按 ``context.registered_web_apis`` 里自己的路由前缀清理旧实例，避免旧
+实例继续响应请求。``registered_web_apis`` 是 ``Context`` 上的公开属性（加下
+划线开头的才是内部属性），不是额外的非公开 import；J0 允许的唯一非公开
+import 仍然只有 ``session_lock_manager``。
 """
 
 from __future__ import annotations

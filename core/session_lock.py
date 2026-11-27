@@ -25,12 +25,16 @@ def acquire_lock(unified_msg_origin: str):
 async def hold_lock(unified_msg_origin: str, timeout: float):
     """在短超时内拿目标会话锁；超时抛 ``TimeoutError``，不无限等下去。
 
+    ``session_lock_manager.acquire_lock`` 本身是 ``@asynccontextmanager``，
+    没有公开的 ``acquire()``；这里按上下文管理器的 ``__aenter__`` /
+    ``__aexit__`` 手动控制，才能只给"等锁"加超时。
+
     ``asyncio.Lock`` 不可重入：调用方必须保证目标会话不是当前会话
     （``wake_send`` 会先拒绝这种情况）。
     """
-    lock = session_lock_manager.acquire_lock(unified_msg_origin)
-    await asyncio.wait_for(lock.acquire(), timeout)
+    manager = session_lock_manager.acquire_lock(unified_msg_origin)
+    await asyncio.wait_for(manager.__aenter__(), timeout)
     try:
         yield
     finally:
-        lock.release()
+        await manager.__aexit__(None, None, None)

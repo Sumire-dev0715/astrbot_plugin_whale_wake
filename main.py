@@ -253,7 +253,8 @@ class WhaleWakePlugin(Star):
                 LOG_PREFIX
                 + "检测到 webchat 平台：AstrBot 会直接发送工具状态，"
                 "wake_skip 在那个平台上无法保证这轮完全静默；"
-                "合成唤醒事件也可能因为没有回填队列被丢掉。"
+                "合成唤醒事件也可能因为没有回填队列被丢掉；"
+                "wake_send 的送达情况由 webchat 适配器决定，插件无法确认。"
             )
 
     def _check_wake_environment(self) -> None:
@@ -688,7 +689,9 @@ class WhaleWakePlugin(Star):
                 f"对方还没回，已经连发 {MAX_UNANSWERED_SENDS} 条了；"
                 "等他回了再发。"
             )
-        segments = self._planned_segments(target_umo, text)
+        segments = self._planned_segments(
+            target_umo, text, event.get_platform_name()
+        )
         if segments == []:
             return "目标会话的分段清理规则把内容删空了，没有发出去。"
         try:
@@ -1035,11 +1038,16 @@ class WhaleWakePlugin(Star):
             return False
         return bool(conversation_id)
 
-    def _planned_segments(self, umo: str, text: str) -> list[tuple[str, float]]:
+    def _planned_segments(
+        self, umo: str, text: str, platform_name: str = ""
+    ) -> list[tuple[str, float]]:
         """按目标会话的分段设置算出 [(文字, 发送前停顿)]。
 
-        返回空列表表示清理规则删掉了全部分段，照 AstrBot 的行为什么也不发。
+        和 AstrBot 的 result_decorate / respond 一样，官方号、钉钉这类平台
+        不参与分段；返回空列表表示清理规则删掉了全部分段，什么也不发。
         """
+        if platform_name in segmentation.EXCLUDED_PLATFORMS:
+            return [(text, 0.0)]
         try:
             conf = self.context.get_config(umo=umo)
         except Exception:  # noqa: BLE001 - 读不到配置就按不分段处理
@@ -1071,7 +1079,12 @@ class WhaleWakePlugin(Star):
     async def _send_segments(
         self, umo: str, segments: list[tuple[str, float]]
     ) -> tuple[str, bool]:
-        """逐段发送；返回 (实际发出的文字, 是否全部发出)。"""
+        """逐段发送；返回 (实际发出的文字, 是否全部发出)。
+
+        AstrBot 的 ``context.send_message`` 返回 True 只表示"找到匹配的
+        平台"（见它的 docstring），适配器内部吞掉发送错误时这里无法感知；
+        能找到平台就按发送成功处理，与 J0 问题 4 的推荐做法一致。
+        """
         sent_parts: list[str] = []
         for text, delay in segments:
             if delay > 0:

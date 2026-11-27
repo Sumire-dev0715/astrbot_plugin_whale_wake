@@ -6,7 +6,7 @@ import importlib
 import sys
 import time
 
-from support import FakeEvent, make_plugin, run
+from support import FakeContext, FakeEvent, PluginClass, make_plugin, run
 
 PACKAGE = "whale_wake_under_test"
 
@@ -39,6 +39,30 @@ def call(dashboard, endpoint):
         path: handler for path, _method, handler, _desc in dashboard._routes()
     }
     return run(dashboard._wrap(routes[endpoint])())
+
+
+def test_plugin_init_registers_routes_and_unregister_keeps_others():
+    """插件加载时真的挂上四个路由；卸载只摘掉自己前缀下的接口。"""
+    context = FakeContext()
+    context.registered_web_apis.append(
+        ("/another_plugin/thing", None, ["GET"], "别人的接口")
+    )
+    plugin = PluginClass(context, {})
+
+    routes = [item[0] for item in context.registered_web_apis]
+    assert routes == [
+        "/another_plugin/thing",
+        web_api.ROUTE_PREFIX + "overview",
+        web_api.ROUTE_PREFIX + "unblock",
+        web_api.ROUTE_PREFIX + "wake/cancel",
+        web_api.ROUTE_PREFIX + "actions",
+    ]
+
+    plugin.dashboard.unregister()
+
+    assert [item[0] for item in context.registered_web_apis] == [
+        "/another_plugin/thing"
+    ]
 
 
 def test_registers_four_routes(tmp_path):

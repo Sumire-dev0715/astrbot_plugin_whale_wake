@@ -170,13 +170,95 @@ def test_send_happens_before_history_write(tmp_path):
     assert journal == ["send", "send", "history"]
 
 
+def test_segmentation_uses_target_session_config(tmp_path):
+    """分段设置读的是目标会话的，不是当前会话或全局的。"""
+    target = _umo("200")
+    manager = FakeConversationManager()
+    _chat(manager, "200")
+    context = FakeContext(
+        config={
+            "platform_settings": {
+                "segmented_reply": {"enable": True, "interval": "0,0"}
+            }
+        },
+        conversation_manager=manager,
+        configs={
+            target: {
+                "platform_settings": {"segmented_reply": {"enable": False}}
+            }
+        },
+    )
+    plugin = make_plugin(tmp_path, context=context)
+
+    run(plugin.wake_send(_event(), "200", "你好。再见！"))
+
+    assert context.sent_messages == [(target, "你好。再见！")]
+
+
+def test_excluded_platform_is_not_segmented(tmp_path):
+    """AstrBot 不对官方号/钉钉分段，wake_send 也照做。"""
+    plugin, manager, context = _plugin(
+        tmp_path, segmented={"enable": True, "interval": "0,0"}
+    )
+    _chat(manager, "200")
+    event = FakeEvent(
+        platform_id=PLATFORM,
+        sender_id="123",
+        name="小周",
+        platform_name="dingtalk",
+    )
+
+    run(plugin.wake_send(event, "200", "你好。再见！"))
+
+    assert context.sent_messages == [(_umo("200"), "你好。再见！")]
+
+
+def test_history_backfill_survives_a_target_turn_that_saved_meanwhile(tmp_path):
+    """目标会话先跑完一轮并回存历史，随后补写的条目仍然在（J0 问题 4）。"""
+    plugin, manager, context = _plugin(tmp_path)
+    _chat(manager, "200")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def target_turn():
+        async with astrbot_stub.session_lock_manager.acquire_lock(_umo("200")):
+            snapshot = manager.history(_umo("200"))
+            started.set()
+            await release.wait()
+            # 模拟目标会话那一轮的 _save_to_history：用旧快照整段覆盖
+            await manager.update_conversation(
+                _umo("200"), None, history=snapshot
+            )
+
+    async def scenario():
+        task = asyncio.create_task(target_turn())
+        await started.wait()
+        plugin.send_lock_timeout = 1.0
+        send_task = asyncio.create_task(
+            plugin.wake_send(_event(), "200", "你好")
+        )
+        await asyncio.sleep(0.02)  # wake_send 正在等目标会话锁
+        release.set()
+        await task
+        return await send_task
+
+    reply = asyncio.run(scenario())
+
+    assert "已发给" in reply
+    history = manager.history(_umo("200"))
+    assert history[-1]["content"] == [
+        {"type": "text", "text": "（主动发的）你好"}
+    ]
+    assert context.sent_messages == [(_umo("200"), "你好")]
+
+
 def test_target_lock_timeout_does_not_send(tmp_path):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
-    lock = astrbot_stub.session_lock_manager.acquire_lock(_umo("200"))
 
     async def hold_and_send():
-        async with lock:
+        # 真实 AstrBot 的 acquire_lock 是 async context manager
+        async with astrbot_stub.session_lock_manager.acquire_lock(_umo("200")):
             plugin.send_lock_timeout = 0.01
             return await plugin.wake_send(_event(), "200", "你好")
 
