@@ -375,6 +375,9 @@ class WakeRuntime:
             if self._blocked(unread.platform_id, unread.umo):
                 # 拉黑后不再为这个人发起任何一轮；未读直接清掉，内容仍在
                 # 会话历史里，解封后也不会拿旧消息再打扰她。
+                self._inflight_unread.pop(
+                    (unread.platform_id, unread.umo), None
+                )
                 try:
                     self.store.clear_unread(unread.platform_id, unread.umo)
                 except Exception:  # noqa: BLE001 - 清不掉下次还会被过滤
