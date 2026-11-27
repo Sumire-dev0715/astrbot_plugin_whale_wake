@@ -1,12 +1,14 @@
-"""鲸醒提示词与工具说明的体积（PLAN 3.13.1）。
+"""鲸醒提示词、工具说明与近况块的体积（PLAN 3.13.1）。
 
 统计模型每轮实际看到的固定文本：
 
 - ``core/prompts.py`` 的鲸醒说明；
 - 每个 LLM 工具的名字、AstrBot 实际发送的完整 description（短描述与长
-  描述），以及参数说明（口径同 AstrBot 4.29.4 的 ``register_llm_tool``）。
+  描述），以及参数说明（口径同 AstrBot 4.29.4 的 ``register_llm_tool``）；
+- 近况块的最坏情况：5 条行动都取最长动作名，称呼/目标各取截断上限，
+  状态取「睡着，挂着 99+ 个唤醒」。实际块不会比它更长。
 
-``total`` = 说明 + 全部工具声明，上限 1200 字；超出时脚本返回 1。
+``total`` = 说明 + 全部工具声明 + 近况块，上限 1200 字；超出时脚本返回 1。
 
 用法：
     python scripts/prompt_sizes.py --json
@@ -89,18 +91,42 @@ def _tool_docs(plugin_cls) -> dict[str, dict]:
     return result
 
 
+def worst_case_recent() -> str:
+    """近况块的最坏情况：长度固定，实际块不会超过它。"""
+    store = astrbot_stub.import_core("store")
+    prompts = astrbot_stub.import_core("prompts")
+    base = 1_700_000_000.0
+    records = [
+        store.ActionRecord(
+            id=index + 1,
+            ts=base + index * 60,
+            action=store.ACTION_SEND,
+            platform_id="platform",
+            umo="platform:FriendMessage:123456789",
+            peer_name="称" * 20,
+            target="9" * 20,
+            reason="",
+        )
+        for index in range(5)
+    ]
+    lines = [store.format_action_brief(record) for record in records]
+    return prompts.recent_block("睡着，挂着 99+ 个唤醒", lines)
+
+
 def collect_sizes(*, plugin_cls=None) -> dict:
-    """测量提示词与工具说明的体积；不传插件类时从仓库里导入。"""
+    """测量提示词、工具说明与近况块的体积；不传插件类时从仓库里导入。"""
     if plugin_cls is None:
         _module, plugin_cls = astrbot_stub.load_plugin(REPO_ROOT)
     prompts = astrbot_stub.import_core("prompts")
 
     guidance = prompts.guidance()
+    recent = worst_case_recent()
     tools = _tool_docs(plugin_cls)
     tool_total = sum(sum(item.values()) for item in tools.values())
-    total = len(guidance) + tool_total
+    total = len(guidance) + tool_total + len(recent)
     return {
         "guidance": len(guidance),
+        "recent": len(recent),
         "tools": tools,
         "tool_total": tool_total,
         "total": total,
@@ -123,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         print(f"鲸醒说明：{sizes['guidance']} 字")
+        print(f"近况块（最坏情况）：{sizes['recent']} 字")
         for name, item in sizes["tools"].items():
             print(
                 f"工具 {name}：{item['description']} 字"

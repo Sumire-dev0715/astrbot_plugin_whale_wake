@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>鲸醒管理</title>
+    <link rel="stylesheet" href="./style.css" />
+    <script src="/api/plugin/page/bridge-sdk.js"></script>
+  </head>
+  <body>
+    <div id="app" class="app" aria-busy="true">
+      <div class="boot" role="status">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>加载中…</span>
+      </div>
+    </div>
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+    <!-- 原生 JS、无需构建，不引用任何外部资源 -->
+    <script src="./app.js"></script>
+  </body>
+</html>

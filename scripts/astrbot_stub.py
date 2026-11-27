@@ -117,7 +117,14 @@ def _build_modules() -> None:
     class AstrMessageEvent:
         pass
 
+    class MessageChain:
+        """消息链替身：只保留 chain 列表，够断言发了几段、每段是什么。"""
+
+        def __init__(self, chain=None, **kwargs):
+            self.chain = list(chain or [])
+
     event_mod.AstrMessageEvent = AstrMessageEvent
+    event_mod.MessageChain = MessageChain
     event_mod.filter = Filter()
     api.event = event_mod
 

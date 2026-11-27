@@ -1,5 +1,16 @@
 # 更新日志
 
+## v0.1.0-dev.4
+
+### 新增
+
+- 吸收补记插件 v1.2.1 的分段逻辑：`core/segmentation.py` 原样搬入（sha256 与补记仓库一致），连同单元测试和与 AstrBot 4.29.4 `ResultDecorateStage.process` 的对拍脚本；对拍样例全部一致。
+- `wake_send(target, text)`：只能发给这个机器人私聊过的人，target 用称呼或 QQ 号。按 J0 问题 4：先拿目标会话锁（不可重入，目标是当前会话时直接拒绝；等锁 5 秒超时），按目标会话的 `platform_settings.segmented_reply` 逐段发送，全部发出后再补写一条以「（主动发的）」开头的 assistant 历史。连发上限：对方一直没回时最多 2 条，对方回了清零。行动记录只记目标，不记正文。
+- 管理页 `pages/wake/`：当前醒着还是睡着、拉黑名单与解封（逃生口）、待唤醒列表与取消、行动记录按时间段/动作筛选。后端 `web_api.py` 注册 `overview`、`unblock`、`wake/cancel`、`actions` 四个接口；解封和取消都走聊天工具用的同一套逻辑，行动记录统一写。
+- 提示词近况块：最近 5 条行动（按当前机器人过滤）和「醒着/睡着、挂着几个唤醒」放在召回块的位置（本轮用户消息的 `_no_save` 附加内容，不进历史、不被压缩）。`scripts/prompt_sizes.py` 把最坏情况的近况块也算进 1200 字，当前 1191 字。
+- 测试：新增 `tests/test_wake_send.py`（分段、按称呼找人、没聊过的人拒绝、当前会话拒绝、先发后写、锁超时、发送失败、连发上限与对方回复清零、正文不落库）、`tests/test_web_api.py`（四个接口与解封后门卫放行）、`tests/test_page_source.py`（脚本顺序、每个 JS 文件 `node --check`、接口与页面调用对齐、用户内容不当 HTML 插入）、`tests/test_recent_block.py`（最近 5 条、只显示当前机器人、睡醒状态、不重复注入）。
+- README 先放一段占位说明，正式 README 由别人写。
+
 ## v0.1.0-dev.3
 
 ### 修复

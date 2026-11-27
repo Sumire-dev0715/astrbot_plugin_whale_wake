@@ -450,6 +450,32 @@ class WakeRuntime:
         self._signal_timer()
         return "已取消。"
 
+    # ------------------------------------------------------------ 管理页
+
+    def pending_view(self, *, platform_id: str | None = None) -> list[dict]:
+        """待唤醒列表（管理页用）：编号、会话、称呼、到点时间与次数。"""
+        result: list[dict] = []
+        for pending in self.store.list_pending(platform_id=platform_id):
+            window_end = pending.window_end
+            result.append(
+                {
+                    "id": pending.id,
+                    "platformId": pending.platform_id,
+                    "umo": pending.umo,
+                    "peerName": _peer_of(self.store, pending),
+                    "kind": pending.kind,
+                    "dueAt": format_ts(pending.due_at),
+                    "dueTimestamp": pending.due_at,
+                    "windowEnd": (
+                        format_ts(window_end) if window_end is not None else ""
+                    ),
+                    "repeatTotal": pending.repeat_total,
+                    "repeatDone": pending.repeat_done,
+                    "note": pending.note,
+                }
+            )
+        return result
+
     # ------------------------------------------------------------ 定时
 
     async def start(self) -> None:

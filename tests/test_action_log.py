@@ -195,6 +195,7 @@ def test_tools_refuse_group_chat(tmp_path):
     assert "私聊" in run(plugin.wake_skip(group_event, "x"))
     assert "私聊" in run(plugin.wake_block(group_event, "123", "x"))
     assert "私聊" in run(plugin.wake_unblock(group_event, "123"))
+    assert "私聊" in run(plugin.wake_send(group_event, "123", "你好"))
     assert "私聊" in run(plugin.wake_log(group_event))
     assert "私聊" in run(plugin.wake_sleep(group_event, ""))
     assert "私聊" in run(plugin.wake_later(group_event, minutes=5))

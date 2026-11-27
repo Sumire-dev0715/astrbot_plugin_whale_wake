@@ -1,4 +1,4 @@
-"""提示词与工具说明合计不超过 1200 字（PLAN 3.13.1），并接进私聊提示词。"""
+"""提示词、工具说明与近况块合计不超过 1200 字（PLAN 3.13.1），并接进私聊提示词。"""
 
 from __future__ import annotations
 
@@ -19,19 +19,40 @@ def test_collect_sizes_has_required_fields():
         "wake_skip",
         "wake_block",
         "wake_unblock",
+        "wake_send",
         "wake_log",
         "wake_sleep",
         "wake_later",
         "wake_cancel",
     }
     assert sizes["guidance"] == len(prompts.guidance()) > 0
+    assert sizes["recent"] == len(prompt_sizes.worst_case_recent()) > 0
     assert sizes["tool_total"] == sum(
         sum(item.values()) for item in sizes["tools"].values()
     )
-    assert sizes["total"] == sizes["guidance"] + sizes["tool_total"]
+    assert sizes["total"] == (
+        sizes["guidance"] + sizes["tool_total"] + sizes["recent"]
+    )
     assert sizes["within_limit"] is True
     assert sizes["total"] <= 1200
     assert sizes["limit"] == 1200
+
+
+def test_recent_block_worst_case_is_really_the_upper_bound():
+    """近况块按固定上限截断：更长的称呼、目标和次数都不会让它更长。"""
+    worst = prompt_sizes.worst_case_recent()
+    assert worst.startswith(prompts.RECENT_MARKER)
+    assert "睡着，挂着 99+ 个唤醒" in worst
+    assert worst.count("；") == 4  # 5 条行动
+    for line in worst.split("最近：", 1)[1].split("；"):
+        assert "主动发消息" in line
+        assert "→" in line
+
+
+def test_recent_block_is_shorter_when_there_is_nothing():
+    block = prompts.recent_block("醒着，挂着 0 个唤醒", [])
+    assert "最近没有行动记录" in block
+    assert len(block) < len(prompt_sizes.worst_case_recent())
 
 
 def test_cli_json_output():
@@ -67,11 +88,19 @@ def test_guidance_injected_only_in_private_chat(tmp_path):
     run(plugin.inject_private_guidance(private, request))
     assert request.system_prompt.startswith("你是小林")
     assert prompts.guidance() in request.system_prompt
+    # 近况块放在召回块的位置：本轮附加内容、_no_save、不进历史
+    assert len(request.extra_user_content_parts) == 1
+    part = request.extra_user_content_parts[0]
+    assert part["_no_save"] is True
+    assert part["text"].startswith(prompts.RECENT_MARKER)
+    assert "醒着" in part["text"]
     # 同一个请求再来一次不会重复追加
     run(plugin.inject_private_guidance(private, request))
     assert request.system_prompt.count(prompts.guidance()) == 1
+    assert len(request.extra_user_content_parts) == 1
 
     group = FakeEvent(private=False)
     group_request = FakeRequest("")
     run(plugin.inject_private_guidance(group, group_request))
     assert group_request.system_prompt == ""
+    assert group_request.extra_user_content_parts == []

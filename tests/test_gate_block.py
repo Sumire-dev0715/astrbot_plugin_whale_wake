@@ -310,7 +310,7 @@ def test_numeric_targets_do_not_raise(tmp_path):
 
 
 def test_blocking_admin_logs_warning(tmp_path, caplog):
-    """管理页解封入口还没做；拉黑管理员要留一条 warning，部署前能看到。"""
+    """拉黑管理员要留一条 warning，部署前能看到；管理页另有解封逃生口。"""
     plugin = make_plugin(tmp_path)
     plugin.context = FakeContext({"admins_id": ["123"]})
     caplog.set_level(logging.WARNING)

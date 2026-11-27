@@ -8,11 +8,12 @@
 - ``unread``           未读：睡着时收到的私聊消息按会话记数；
 - ``blocks``           拉黑：按 platform_id + sender_id 记；
 - ``send_streaks``     连发计数：主动发消息时对方一直没回的连发条数；
-- ``meta``             模式版本，睡眠状态等少量全局状态也放这里。
+- ``meta``             模式版本、睡眠状态，以及见过的私聊对象（称呼）也放这里。
 
 睡眠/唤醒用 ``meta``、``pending_wakes``、``unread`` 三张表；发给别的私聊
-与管理页以后只在这套表上加读写，不改已有列的含义。行动记录没有自动清理
-逻辑（PLAN 3.13.1：全量保留）。
+用 ``send_streaks`` 与 ``meta`` 里的 ``peer:`` 项；管理页只读这些表并做
+解封/取消，不改已有列的含义。行动记录没有自动清理逻辑（PLAN 3.13.1：
+全量保留）。
 """
 
 from __future__ import annotations
@@ -29,9 +30,14 @@ SCHEMA_VERSION = 1
 # wake_log 每次最多返回这么多条（PLAN 3.13.6）
 MAX_LOG_LIMIT = 50
 DEFAULT_LOG_LIMIT = 20
+# 提示词「近况」块里每条行动能带的一个称呼/目标最多显示这么多字：
+# 块要算进 1200 字上限，长 QQ 号或长昵称必须截断
+BRIEF_FIELD_CHARS = 6
+# 私聊对象存在 meta 里的键前缀，值为对方称呼；只记称呼，不记消息正文
+PEER_META_PREFIX = "peer:"
 
-# 3.13.6 列出的全部动作。不回、拉黑、解除拉黑、醒来、睡下、约唤醒、取消
-# 唤醒、被唤醒已经会写入；主动发消息由后面一项写入。
+# 3.13.6 列出的全部动作。醒来、睡下、不回、约唤醒、取消唤醒、被唤醒、
+# 主动发消息、拉黑、解除拉黑都由对应路径写入。
 ACTION_WAKE = "wake"
 ACTION_SLEEP = "sleep"
 ACTION_SKIP = "skip"
@@ -211,6 +217,24 @@ def format_action(record: ActionRecord) -> str:
     return " · ".join(parts)
 
 
+def _brief_field(text: str) -> str:
+    """截断一个字段；块的长度上限因此是固定的（PLAN 3.13.1 的 1200 字）。"""
+    value = str(text or "").strip()
+    if len(value) <= BRIEF_FIELD_CHARS:
+        return value
+    return value[:BRIEF_FIELD_CHARS]
+
+
+def format_action_brief(record: ActionRecord) -> str:
+    """把一条行动压成提示词里的一小段：时间、动作、对方/目标，不带原因与会话。"""
+    parts = [time.strftime("%m-%d %H:%M", time.localtime(record.ts)), record.label]
+    if record.peer_name:
+        parts.append(_brief_field(record.peer_name))
+    if record.target and record.target != record.peer_name:
+        parts.append("→" + _brief_field(record.target))
+    return " ".join(parts)
+
+
 def _pending_from_row(row) -> PendingWake:
     window_end = row["window_end"]
     return PendingWake(
@@ -308,20 +332,29 @@ class StateStore:
         start: float | None = None,
         end: float | None = None,
         limit: int = DEFAULT_LOG_LIMIT,
+        *,
+        platform_id: str | None = None,
+        action: str | None = None,
     ) -> list[ActionRecord]:
-        """按时间段查行动记录，从新到旧；最多 MAX_LOG_LIMIT 条。"""
+        """按时间段/机器人/动作查行动记录，从新到旧；最多 MAX_LOG_LIMIT 条。"""
         count = max(1, min(int(limit), MAX_LOG_LIMIT))
         sql = (
             "SELECT id, ts, action, platform_id, umo, peer_name, target, reason "
             "FROM actions WHERE 1 = 1"
         )
-        params: list[float] = []
+        params: list = []
         if start is not None:
             sql += " AND ts >= ?"
             params.append(start)
         if end is not None:
             sql += " AND ts <= ?"
             params.append(end)
+        if platform_id is not None:
+            sql += " AND platform_id = ?"
+            params.append(str(platform_id))
+        if action is not None:
+            sql += " AND action = ?"
+            params.append(str(action))
         sql += " ORDER BY ts DESC, id DESC LIMIT ?"
         params.append(count)
         with closing(self._connect()) as conn:
@@ -363,6 +396,53 @@ class StateStore:
         with closing(self._connect()) as conn:
             conn.execute("DELETE FROM meta WHERE key = ?", (str(key),))
             conn.commit()
+
+    def list_meta(self, prefix: str = "") -> list[tuple[str, str]]:
+        """列出键以 prefix 开头的全局状态；meta 很小，直接在 Python 里筛。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT key, value FROM meta").fetchall()
+        return [
+            (str(row["key"]), str(row["value"]))
+            for row in rows
+            if str(row["key"]).startswith(prefix)
+        ]
+
+    # ------------------------------------------------------ 私聊对象称呼
+
+    def remember_peer(
+        self, platform_id: str, sender_id: str, peer_name: str
+    ) -> None:
+        """记下一个私聊过的对象与称呼，供 wake_send 按称呼找人。
+
+        只存称呼，不存消息正文。称为空时不写，免得把已有称呼覆盖成空；
+        称呼没变时不重复写库。
+        """
+        name = str(peer_name or "").strip()
+        sender_id = str(sender_id or "").strip()
+        if not sender_id or not name:
+            return
+        key = f"{PEER_META_PREFIX}{platform_id}:{sender_id}"
+        if self.get_meta(key) == name:
+            return
+        self.set_meta(key, name)
+
+    def get_peer_name(self, platform_id: str, sender_id: str) -> str:
+        """按机器人 + QQ 号取记下的称呼；没记过时返回空串。"""
+        return self.get_meta(f"{PEER_META_PREFIX}{platform_id}:{sender_id}")
+
+    def find_peers_by_name(
+        self, platform_id: str, name: str
+    ) -> list[tuple[str, str]]:
+        """按称呼找这个机器人私聊过的对象，返回 [(sender_id, peer_name)]。"""
+        name = str(name or "").strip()
+        if not name:
+            return []
+        prefix = f"{PEER_META_PREFIX}{platform_id}:"
+        result: list[tuple[str, str]] = []
+        for key, value in self.list_meta(prefix):
+            if value == name:
+                result.append((key[len(prefix) :], value))
+        return sorted(result)
 
     # ---------------------------------------------------------- 待唤醒
 
@@ -644,3 +724,70 @@ class StateStore:
             )
             for row in rows
         ]
+
+    def list_blocks(self, *, platform_id: str | None = None) -> list[BlockRecord]:
+        """列出黑名单，按拉黑时间从早到晚；管理页和解封入口用。"""
+        sql = (
+            "SELECT platform_id, sender_id, peer_name, reason, created_at "
+            "FROM blocks WHERE 1 = 1"
+        )
+        params: list[str] = []
+        if platform_id is not None:
+            sql += " AND platform_id = ?"
+            params.append(str(platform_id))
+        sql += " ORDER BY created_at ASC, sender_id ASC"
+        with closing(self._connect()) as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            BlockRecord(
+                platform_id=str(row["platform_id"]),
+                sender_id=str(row["sender_id"]),
+                peer_name=str(row["peer_name"]),
+                reason=str(row["reason"]),
+                created_at=float(row["created_at"]),
+            )
+            for row in rows
+        ]
+
+    # -------------------------------------------------------- 连发计数
+
+    def get_send_streak(self, platform_id: str, umo: str) -> int:
+        """这个私聊里连续主动发了几条、对方还没回。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT streak FROM send_streaks "
+                "WHERE platform_id = ? AND umo = ?",
+                (str(platform_id or ""), str(umo or "")),
+            ).fetchone()
+        return 0 if row is None else int(row["streak"])
+
+    def bump_send_streak(
+        self, platform_id: str, umo: str, *, ts: float | None = None
+    ) -> int:
+        """主动发出一条后计数 +1，返回新计数。"""
+        moment = time.time() if ts is None else float(ts)
+        current = self.get_send_streak(platform_id, umo)
+        streak = current + 1
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO send_streaks "
+                "(platform_id, umo, streak, last_sent_at) VALUES (?, ?, ?, ?)",
+                (str(platform_id or ""), str(umo or ""), streak, moment),
+            )
+            conn.commit()
+        return streak
+
+    def reset_send_streak(self, platform_id: str, umo: str) -> None:
+        """对方回了消息：连发计数清零。没有记录时不写库。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM send_streaks WHERE platform_id = ? AND umo = ?",
+                (str(platform_id or ""), str(umo or "")),
+            ).fetchone()
+            if row is None:
+                return
+            conn.execute(
+                "DELETE FROM send_streaks WHERE platform_id = ? AND umo = ?",
+                (str(platform_id or ""), str(umo or "")),
+            )
+            conn.commit()

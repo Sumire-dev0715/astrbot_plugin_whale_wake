@@ -39,7 +39,7 @@ class FakeConversation:
 
 
 class FakeConversationManager:
-    """只实现鲸醒补历史用到的四个方法。"""
+    """只实现鲸醒补历史、查私聊对象用到的几个方法。"""
 
     def __init__(self):
         self._current: dict[str, str] = {}
@@ -68,6 +68,22 @@ class FakeConversationManager:
             return None
         return FakeConversation(cid, self._histories[cid])
 
+    async def get_conversations(
+        self, unified_msg_origin: str | None = None, platform_id: str | None = None
+    ):
+        """按会话或平台列出对话；wake_send 用它确认对方私聊过。"""
+        if unified_msg_origin is not None:
+            cid = self._current.get(unified_msg_origin)
+            if cid is None:
+                return []
+            return [FakeConversation(cid, self._histories.get(cid, []))]
+        result = []
+        for umo, cid in self._current.items():
+            if platform_id is not None and not umo.startswith(platform_id + ":"):
+                continue
+            result.append(FakeConversation(cid, self._histories.get(cid, [])))
+        return result
+
     async def update_conversation(
         self,
         umo: str,
@@ -95,24 +111,52 @@ class FakePlatformManager:
 
 
 class FakeContext:
-    """插件读 AstrBot 全局配置、补会话历史用的最小上下文。"""
+    """插件读 AstrBot 全局配置、发消息、补会话历史用的最小上下文。"""
 
     def __init__(
         self,
         config: dict | None = None,
         conversation_manager: FakeConversationManager | None = None,
         platform_manager: FakePlatformManager | None = None,
+        configs: dict[str, dict] | None = None,
     ):
         self._config = config or {}
+        # 目标会话单独的配置（context.get_config(umo=...)）
+        self._configs = dict(configs or {})
         self.conversation_manager = (
             conversation_manager
             if conversation_manager is not None
             else FakeConversationManager()
         )
         self.platform_manager = platform_manager
+        # wake_send 发出的消息：(umo, 纯文字)
+        self.sent_messages: list[tuple[str, str]] = []
+        # 发送顺序与历史写入顺序可以放进同一个列表里断言
+        self.journal: list[str] = []
+        self.send_ok = True
+        self.send_error: Exception | None = None
+        self.registered_web_apis: list = []
 
     def get_config(self, umo: str | None = None):
+        if umo and umo in self._configs:
+            return self._configs[umo]
         return self._config
+
+    async def send_message(self, session: str, message_chain):
+        if self.send_error is not None:
+            raise self.send_error
+        text = "".join(
+            str(getattr(item, "text", "") or "")
+            for item in getattr(message_chain, "chain", [])
+        )
+        self.journal.append("send")
+        if not self.send_ok:
+            return False
+        self.sent_messages.append((session, text))
+        return True
+
+    def register_web_api(self, route, view, methods, desc):
+        self.registered_web_apis.append((route, view, methods, desc))
 
 
 class FakeMessageObj:
@@ -250,10 +294,10 @@ class FakeRequest:
         self.extra_user_content_parts: list = []
 
 
-def make_plugin(tmp_path: Path, **config) -> PluginClass:
+def make_plugin(tmp_path: Path, *, context=None, **config) -> PluginClass:
     """搭一个插件实例：绕过 __init__ 的数据目录解析，其余照常建库。"""
     plugin = object.__new__(PluginClass)
-    plugin.context = FakeContext()
+    plugin.context = context if context is not None else FakeContext()
     plugin.config = config
     plugin._init_state(tmp_path)
     return plugin
