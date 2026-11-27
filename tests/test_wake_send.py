@@ -283,6 +283,19 @@ def test_send_failure_leaves_no_history_or_streak(tmp_path):
     assert plugin.store.query_actions() == []
 
 
+def test_send_exception_leaves_no_history_or_streak(tmp_path):
+    plugin, manager, context = _plugin(tmp_path)
+    _chat(manager, "200")
+    context.send_error = RuntimeError("platform send failed")
+
+    reply = run(plugin.wake_send(_event(), "200", "你好"))
+
+    assert "发不出去" in reply
+    assert manager.history(_umo("200")) == []
+    assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 0
+    assert plugin.store.query_actions() == []
+
+
 def test_cleanup_removing_everything_sends_nothing(tmp_path):
     plugin, manager, context = _plugin(
         tmp_path,
