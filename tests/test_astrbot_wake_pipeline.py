@@ -23,13 +23,18 @@ IMAGE = "astrbot:4.29.4-dev"
 
 DRIVER = r"""
 import asyncio
+import inspect
 import json
 import sys
 import types
 
 from astrbot.api import FunctionTool, ToolSet
 from astrbot.api.star import StarTools
+from astrbot.core import astr_main_agent
 from astrbot.core.pipeline.context_utils import call_event_hook
+from astrbot.core.pipeline.process_stage.method.agent_sub_stages import (  # noqa: E402
+    internal as internal_module,
+)
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.star.star import star_map
@@ -100,6 +105,17 @@ def _tool(name):
 
 
 async def main():
+    # 摘 send_message_to_user 的前提：AstrBot 在 build_main_agent 里把这把工具
+    # 加进 req.func_tool，而 on_llm_request 在 build 之后才触发。这里直接读
+    # 镜像里的源码锁住这个顺序；哪天上游改了，这条测试会先失败。
+    build_source = inspect.getsource(astr_main_agent.build_main_agent)
+    stage_source = inspect.getsource(internal_module.InternalAgentSubStage)
+    build_at = stage_source.find("build_main_agent(")
+    hook_at = stage_source.find("OnLLMRequestEvent")
+    strip_order = {
+        "build_adds_send_tool": "SendMessageToUserTool" in build_source,
+        "hook_after_build": build_at >= 0 and hook_at >= 0 and build_at < hook_at,
+    }
     wake_round = wake_module.WakeRound(
         platform_id="Bot-A",
         umo="Bot-A:FriendMessage:123",
@@ -138,6 +154,7 @@ async def main():
                 "forged_own": plugin._is_own_wake(forged),
                 "guidance": "[鲸醒]" in request.system_prompt,
                 "tools": tool_names,
+                "strip_order": strip_order,
                 "text": event.get_message_str(),
             },
             ensure_ascii=False,
@@ -204,4 +221,9 @@ def test_synthetic_wake_round_reaches_on_llm_request():
     assert payload["guidance"] is True
     # 真实的 ToolSet 上摘掉内置工具，别的工具还在
     assert payload["tools"] == ["wake_skip"]
+    # 前提锁在镜像源码上：内置工具在 build_main_agent 里加，钩子在 build 之后
+    assert payload["strip_order"] == {
+        "build_adds_send_tool": True,
+        "hook_after_build": True,
+    }
     assert payload["text"].startswith("（系统提醒）")

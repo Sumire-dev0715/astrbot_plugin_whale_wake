@@ -16,9 +16,11 @@ from support import (
     PluginClass,
     make_plugin,
     main,
+    message_text,
     new_run_context,
     prompts,
     run,
+    skip,
     start_wake_rounds,
     star_tools,
     store,
@@ -29,6 +31,18 @@ from support import (
 
 def _use_clock(plugin, clock: FakeClock) -> None:
     plugin.wake_runtime.clock = clock
+
+
+def _round_replied_and_peer_answered(plugin, record) -> None:
+    """模拟唤醒轮真的回了消息，对方随后也回了：连发计数清零。"""
+    synthetic = wake_event(record)
+    run(plugin.remember_turn_start(synthetic, new_run_context()[0]))
+    run(plugin.release_after_message(synthetic))
+    run(
+        plugin.gate_blocked(
+            FakeEvent(sender_id=synthetic.get_sender_id(), message_str="回你")
+        )
+    )
 
 
 def test_synthetic_round_goes_through_llm_request_and_is_distinguishable(tmp_path):
@@ -229,6 +243,8 @@ def test_irregular_wake_limits_and_repeats(tmp_path):
         clock.value = due
         run(plugin.wake_runtime.tick())
         assert len(star_tools.committed_events) == index + 1
+        # 每一轮都回了消息、对方也回了：连发计数清零，下一次照常醒
+        _round_replied_and_peer_answered(plugin, star_tools.committed_events[-1])
     assert plugin.store.list_pending() == []
     assert all(
         "你约过的：随机醒" in item.abm.message_str
@@ -725,3 +741,184 @@ def test_unread_wake_reply_does_not_count_as_an_unanswered_send(tmp_path):
     run(plugin.release_after_message(synthetic))
 
     assert plugin.store.get_send_streak("Bot-A", umo) == 0
+
+
+def test_wakes_due_together_do_not_exceed_the_streak(tmp_path):
+    """同一会话多个唤醒同时到点：发起时先占名额，最多只投两条。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+    umo = event.unified_msg_origin
+    for _ in range(3):
+        assert "编号" in run(plugin.wake_later(event, minutes=1, note="看看他"))
+    assert len(plugin.store.list_pending()) == 3
+
+    clock.advance(60)
+    run(plugin.wake_runtime.tick())
+
+    assert len(star_tools.committed_events) == 2
+    assert plugin.store.list_pending() == []
+    skips = [
+        record
+        for record in plugin.store.query_actions()
+        if record.action == store.ACTION_WAKE_UNANSWERED
+    ]
+    assert len(skips) == 1
+
+    # 两条都发出回复以后：状态库计数 2、占位退干净，后续唤醒照样跳过
+    for record in list(star_tools.committed_events):
+        synthetic = wake_event(record)
+        run(plugin.remember_turn_start(synthetic, new_run_context()[0]))
+        run(plugin.release_after_message(synthetic))
+    assert plugin.store.get_send_streak("Bot-A", umo) == 2
+    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 2
+
+    run(plugin.wake_later(event, minutes=1, note="第四条"))
+    clock.advance(60)
+    run(plugin.wake_runtime.tick())
+    assert len(star_tools.committed_events) == 2
+    assert plugin.store.list_pending() == []
+
+
+def test_skipped_wake_still_wakes_a_sleeping_bot(tmp_path):
+    """睡着时约的唤醒被跳过，也要先把她叫醒，不能留下永远睡着的状态。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+    umo = event.unified_msg_origin
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))  # 睡下，等叫醒
+    # 睡着时另一个人留了未读；她对这个会话已经连发两条、对方没回
+    run(plugin.gate_blocked(FakeEvent(sender_id="456", message_str="在吗")))
+    plugin.store.bump_send_streak("Bot-A", umo)
+    plugin.store.bump_send_streak("Bot-A", umo)
+    run(plugin.wake_later(event, minutes=5, note="看看他"))
+    star_tools.reset()
+
+    clock.advance(300)
+    run(plugin.wake_runtime.tick())
+
+    assert plugin.wake_runtime.is_sleeping("Bot-A") is False
+    assert len(star_tools.committed_events) == 1
+    assert "1 条未读" in star_tools.committed_events[0].abm.message_str
+    assert plugin.store.list_pending() == []
+    # 这一次仍然记成「对方没回，跳过」，没有当成一次唤醒
+    assert [
+        record.action
+        for record in plugin.store.query_actions()
+        if record.action in (store.ACTION_WAKE_UNANSWERED, store.ACTION_WOKEN)
+    ] == [store.ACTION_WAKE_UNANSWERED]
+
+
+def test_skip_record_is_retried_if_it_cannot_be_written(tmp_path):
+    """跳过记录写不进去时先不消费，下一次 tick 补记，不能悄悄丢掉。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+    umo = event.unified_msg_origin
+    run(plugin.wake_later(event, minutes=1, note="看看他"))
+    plugin.store.bump_send_streak("Bot-A", umo)
+    plugin.store.bump_send_streak("Bot-A", umo)
+    original = plugin.store.record_action
+    failed = {"once": True}
+
+    def flaky(action, **kwargs):
+        if action == store.ACTION_WAKE_UNANSWERED and failed["once"]:
+            failed["once"] = False
+            raise RuntimeError("database is locked")
+        return original(action, **kwargs)
+
+    plugin.store.record_action = flaky
+    clock.advance(60)
+    run(plugin.wake_runtime.tick())
+
+    assert len(plugin.store.list_pending()) == 1  # 没消费，等下次补记
+    assert [
+        record
+        for record in plugin.store.query_actions()
+        if record.action == store.ACTION_WAKE_UNANSWERED
+    ] == []
+
+    run(plugin.wake_runtime.tick())
+
+    assert plugin.store.list_pending() == []
+    skips = [
+        record
+        for record in plugin.store.query_actions()
+        if record.action == store.ACTION_WAKE_UNANSWERED
+    ]
+    assert len(skips) == 1  # 补记一次，不重复
+
+
+def test_skipped_round_releases_its_reservation(tmp_path):
+    """唤醒轮自己回了「不回」：占的连发名额要退掉，不能挡住下一次。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+    umo = event.unified_msg_origin
+    plugin.store.bump_send_streak("Bot-A", umo)  # 已经主动发过 1 条
+    run(plugin.wake_later(event, minutes=1, note="看看他"))
+    clock.advance(60)
+    run(plugin.wake_runtime.tick())
+
+    assert len(star_tools.committed_events) == 1
+    synthetic = wake_event(star_tools.committed_events[0])
+    context = new_run_context()[0]
+    run(plugin.remember_turn_start(synthetic, context))
+    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 2  # 1 + 占位
+
+    run(plugin.wake_skip(synthetic, "不想说"))
+    run(plugin.rewrite_skip_turn(synthetic, context, None))
+
+    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 1
+    # 下一次到点还能发起（1 < 2），不会被上一轮的占位挡住
+    run(plugin.wake_later(event, minutes=1, note="再过一次"))
+    clock.advance(60)
+    run(plugin.wake_runtime.tick())
+    assert len(star_tools.committed_events) == 2
+
+
+def test_stale_proactive_reservation_expires(tmp_path):
+    """合成事件被管道静默丢掉时，占位到期自动作废，不会永久挡住唤醒。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    umo = "Bot-A:FriendMessage:123"
+
+    plugin.wake_runtime.reserve_proactive("Bot-A", umo)
+    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 1
+
+    clock.advance(wake.PROACTIVE_RESERVE_SECONDS + 1)
+
+    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 0
+
+
+def test_skip_with_sent_text_keeps_its_reservation(tmp_path):
+    """同一响应里先说了文字再 wake_skip：这一轮确实发了消息，名额不退回。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+    umo = event.unified_msg_origin
+    run(plugin.wake_later(event, minutes=1, note="看看他"))
+    clock.advance(60)
+    run(plugin.wake_runtime.tick())
+
+    synthetic = wake_event(star_tools.committed_events[0])
+    context, begin = new_run_context(sent_text="先说一句")
+    run(plugin.remember_turn_start(synthetic, context))
+    synthetic.set_extra(skip.SKIP_BEGIN, begin)
+    synthetic.set_extra(skip.SKIP_FLAG, True)
+
+    run(plugin.rewrite_skip_turn(synthetic, context, None))
+
+    assert message_text(context.messages[-1]) == "先说一句"
+    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 1  # 名额还在
+
+    run(plugin.release_after_message(synthetic))
+
+    assert plugin.store.get_send_streak("Bot-A", umo) == 1
+    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 1

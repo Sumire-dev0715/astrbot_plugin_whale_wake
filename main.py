@@ -486,15 +486,23 @@ class WhaleWakePlugin(Star):
         只算 ``wake_later`` 到点的那一轮；睡醒回未读是对方发过消息后的
         回应，门卫已经把计数清零，那一轮不计数。``wake_skip``、空回复等
         没有发出内容的情况不会走到 ``after_message_sent``，自然也不计数。
+
+        发起这一轮时已经占了一个连发名额（``reserve_proactive``），这里把
+        它转成真实计数：从发起到发出之间别的唤醒看到的是「已发」的条数。
         """
         if event.get_extra(WAKE_KIND_EXTRA) != ROUND_SCHEDULED:
             return
-        try:
-            self.store.bump_send_streak(
-                event.get_platform_id(), event.unified_msg_origin
-            )
-        except Exception:  # noqa: BLE001 - 计数没加上不影响已经发出的消息
-            logger.warning(LOG_PREFIX + "写入连发计数失败")
+        self.wake_runtime.confirm_proactive(
+            event.get_platform_id(), event.unified_msg_origin
+        )
+
+    def _release_scheduled_reservation(self, event: AstrMessageEvent) -> None:
+        """这一轮不会发消息：把自我唤醒占的连发名额退掉。"""
+        if event.get_extra(WAKE_KIND_EXTRA) != ROUND_SCHEDULED:
+            return
+        self.wake_runtime.release_proactive(
+            event.get_platform_id(), event.unified_msg_origin
+        )
 
     # ===================================================== 提示词与工具
 
@@ -606,6 +614,7 @@ class WhaleWakePlugin(Star):
     ):
         """本轮调用过 wake_skip 时改写历史；同时决定这轮何时放全局锁。"""
         skipped = bool(event.get_extra(skip_runtime.SKIP_FLAG))
+        outcome = None
         try:
             if skipped:
                 begin = event.get_extra(skip_runtime.SKIP_BEGIN)
@@ -624,6 +633,10 @@ class WhaleWakePlugin(Star):
                 or getattr(llm_response, "role", "") == "err"
                 or not self._response_has_content(llm_response)
             ):
+                # 同一个响应里已经说出文字（wake_skip 前的文字会先发出去）时，
+                # 这一轮确实发了消息，连发名额留给 after_message_sent 转成计数
+                if not (skipped and outcome == skip_runtime.OUTCOME_KEPT_TEXT):
+                    self._release_scheduled_reservation(event)
                 self.turn_lock.release_current()
 
     @staticmethod
@@ -767,11 +780,11 @@ class WhaleWakePlugin(Star):
         except Exception:  # noqa: BLE001 - 查不了黑名单时宁可先不发
             logger.warning(LOG_PREFIX + "读取黑名单失败，主动消息先不发")
             return "黑名单暂时查不了，等会儿再试。"
-        try:
-            streak = self.store.get_send_streak(platform_id, target_umo)
-        except Exception:  # noqa: BLE001 - 读不出计数时按 0 处理
-            streak = 0
-        if streak >= MAX_UNANSWERED_SENDS:
+        # 计数要等消息真的发出后才写，已经发起、还没发出的唤醒先占着名额；
+        # 两条路径合起来才算「对方没回时最多连发 2 条」
+        if self.wake_runtime.proactive_streak(platform_id, target_umo) >= (
+            MAX_UNANSWERED_SENDS
+        ):
             return (
                 f"对方还没回，已经连发 {MAX_UNANSWERED_SENDS} 条了；"
                 "等他回了再发。"
@@ -781,6 +794,8 @@ class WhaleWakePlugin(Star):
         )
         if segments == []:
             return "目标会话的分段清理规则把内容删空了，没有发出去。"
+        self.wake_runtime.reserve_proactive(platform_id, target_umo)
+        confirmed = False
         try:
             async with hold_lock(
                 target_umo, getattr(self, "send_lock_timeout", SEND_LOCK_TIMEOUT)
@@ -798,13 +813,15 @@ class WhaleWakePlugin(Star):
                     )
                 except Exception:  # noqa: BLE001 - 消息已发出，历史补不上只记 warning
                     logger.warning(LOG_PREFIX + "主动消息的历史补写失败")
-                try:
-                    self.store.bump_send_streak(platform_id, target_umo)
-                except Exception:  # noqa: BLE001 - 计数写不进去不影响已发出的消息
-                    logger.warning(LOG_PREFIX + "写入连发计数失败")
+                # 预留转成计数；写库失败时预留留着（到期作废），不再连发
+                self.wake_runtime.confirm_proactive(platform_id, target_umo)
+                confirmed = True
         except TimeoutError:
             logger.warning(LOG_PREFIX + "等待目标会话锁超时，主动消息没有发出")
             return "对方会话正忙，等会儿再发。"
+        finally:
+            if not confirmed:
+                self.wake_runtime.release_proactive(platform_id, target_umo)
         name = peer_name or self._peer_name(platform_id, sender_id)
         self._record(ACTION_SEND, event, target=sender_id, peer_name=name)
         if not complete:

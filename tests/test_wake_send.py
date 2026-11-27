@@ -6,12 +6,14 @@ import asyncio
 import sqlite3
 
 from support import (
+    FakeClock,
     FakeContext,
     FakeConversationManager,
     FakeEvent,
     astrbot_stub,
     make_plugin,
     run,
+    star_tools,
 )
 
 PLATFORM = "Bot-A"
@@ -347,3 +349,59 @@ def test_send_refuses_blocked_target(tmp_path):
     assert manager.history(_umo("200")) == []
     assert [record.action for record in plugin.store.query_actions()] == ["block"]
     assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 0
+
+
+def test_scheduled_wake_is_skipped_after_two_wake_sends(tmp_path):
+    """wake_send 与自我唤醒共用一个连发计数：发满 2 条后到点的唤醒不再发起。"""
+    plugin, manager, context = _plugin(tmp_path)
+    _chat(manager, "200")
+    clock = FakeClock(1_000_000)
+    plugin.wake_runtime.clock = clock
+    event = _event()
+
+    assert "已发给" in run(plugin.wake_send(event, "200", "第一条"))
+    assert "已发给" in run(plugin.wake_send(event, "200", "第二条"))
+    run(
+        plugin.wake_later(
+            FakeEvent(platform_id=PLATFORM, sender_id="200", umo=_umo("200")),
+            minutes=1,
+            note="看看他",
+        )
+    )
+
+    clock.advance(60)
+    run(plugin.wake_runtime.tick())
+
+    assert star_tools.committed_events == []
+    assert plugin.store.list_pending() == []
+    assert [
+        record.reason
+        for record in plugin.store.query_actions()
+        if record.action == "wake_unanswered"
+    ] == ["对方没回，跳过"]
+
+
+def test_wake_send_sees_an_inflight_scheduled_wake(tmp_path):
+    """到点的唤醒已经投出去、回复还没发出时，wake_send 不能再多算一条。"""
+    plugin, manager, context = _plugin(tmp_path)
+    _chat(manager, "200")
+    clock = FakeClock(1_000_000)
+    plugin.wake_runtime.clock = clock
+    plugin.store.bump_send_streak(PLATFORM, _umo("200"))  # 已经 1 条没回
+    run(
+        plugin.wake_later(
+            FakeEvent(platform_id=PLATFORM, sender_id="200", umo=_umo("200")),
+            minutes=1,
+            note="看看他",
+        )
+    )
+
+    clock.advance(60)
+    run(plugin.wake_runtime.tick())
+    assert len(star_tools.committed_events) == 1  # 1 + 占位 = 2，还可以发起
+
+    reply = run(plugin.wake_send(_event(), "200", "再发一条"))
+
+    assert "还没回" in reply
+    assert context.sent_messages == []
+    assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 1

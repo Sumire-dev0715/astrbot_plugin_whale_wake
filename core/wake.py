@@ -23,6 +23,9 @@
 具体时刻在排的时候按区间分桶随机挑好，存在 meta 里，重启后照原计划醒。
 对方一直没回、连发计数已经到 ``MAX_UNANSWERED_SENDS`` 时，到点的唤醒
 不发起这一轮，只记一条「对方没回，跳过」；不定时唤醒的这一次照样算用掉。
+计数要等那一轮的回复真的发出后才写进状态库，所以在发起时先占一个名额
+（``reserve_proactive``），确认发出时再转成计数；同一会话多个唤醒同时到点
+时，第二个之后的名额已经被占住，不会一起投出去。
 """
 
 from __future__ import annotations
@@ -77,6 +80,9 @@ MAX_WINDOW_SECONDS = 24 * 3600
 # 对方一直没回时，对同一个人最多连发几条主动消息（PLAN 3.13.6）：
 # wake_send 与自我唤醒那一轮在原会话里发出的回复合计计数。
 MAX_UNANSWERED_SENDS = 2
+# 已经发起、还没确认发出的主动消息按这个时长占住连发名额；管道把合成
+# 事件静默丢掉时预留自动作废，不会永久挡住后面的唤醒。
+PROACTIVE_RESERVE_SECONDS = 600.0
 
 # 后台定时任务的节奏：没有到点项时最多睡这么久，有到点项时贴着到点时间醒
 DEFAULT_TICK_SECONDS = 60.0
@@ -142,6 +148,9 @@ class WakeRuntime:
         self._unread_retry_at = 0.0
         # 已经投出去、还没进 agent 的未读：同一个会话别重复发起
         self._inflight_unread: dict[tuple[str, str], float] = {}
+        # 已经发起、还没确认发出的主动消息（含 wake_send 与到点的自我唤醒），
+        # 按会话记占位时间；连发上限要把这段窗口算进去
+        self._proactive_reserved: dict[tuple[str, str], list[float]] = {}
 
     # ------------------------------------------------------------ 状态
 
@@ -676,29 +685,33 @@ class WakeRuntime:
             logger.info(LOG_PREFIX + "到点的唤醒目标已被拉黑，取消这一条")
             self._finish_pending(pending)
             return
-        if self._send_streak(pending.platform_id, pending.umo) >= MAX_UNANSWERED_SENDS:
-            # 对方一直没回、主动消息已经连发到上限：这一轮不发起，只记一条
-            # 行动。不定时唤醒的这一次同样算用掉，剩下的次数照常挂着。
-            logger.info(LOG_PREFIX + "连发已满，跳过到点的唤醒")
-            self._mark_pending_fired(pending.id, pending.repeat_done)
-            self._record(
-                ACTION_WAKE_UNANSWERED,
-                platform_id=pending.platform_id,
-                umo=pending.umo,
-                peer_name=_peer_of(self.store, pending),
-                reason="对方没回，跳过",
-            )
-            self._consume_pending(pending)
-            return
         peer_name = _peer_of(self.store, pending)
         if self.is_sleeping(pending.platform_id):
-            # 约好的唤醒也是一种叫醒：先把这台机器人的睡眠状态收掉，未读一起提
+            # 约好的唤醒也是一种叫醒：先把这台机器人的睡眠状态收掉，未读一起提。
+            # 放在连发检查之前：这一轮即使被跳过，睡着的她也得醒过来，否则
+            # 睡眠状态留着、这条唤醒又被消费掉，就没有任何路径能叫醒她了。
             await self.wake(
                 "补上错过的唤醒" if missed else "约好的唤醒",
                 platform_id=pending.platform_id,
                 umo=pending.umo,
                 peer_name=peer_name,
             )
+        if self.proactive_streak(pending.platform_id, pending.umo) >= (
+            MAX_UNANSWERED_SENDS
+        ):
+            # 对方一直没回、主动消息已经连发到上限：这一轮不发起，只记一条
+            # 行动。不定时唤醒的这一次同样算用掉，剩下的次数照常挂着。
+            logger.info(LOG_PREFIX + "连发已满，跳过到点的唤醒")
+            if not self._record_unanswered(pending):
+                # 行动记录写不进去就先不消费，下次 tick 再记一次；否则这条
+                # 「对方没回，跳过」会悄悄丢掉（PLAN 3.13.6 要求记下来）
+                return
+            # 记录写在 fired 标记之前：进程在两步之间退出时，下次启动只会
+            # 看到「已记录、未消费」，补一次消费，不会少记；标记或消费都写
+            # 失败时最多再记一条，宁可重复也不丢
+            self._mark_pending_fired(pending.id, pending.repeat_done)
+            self._consume_pending(pending)
+            return
         wake_round = WakeRound(
             platform_id=pending.platform_id,
             umo=pending.umo,
@@ -707,7 +720,11 @@ class WakeRuntime:
             text=_scheduled_text(pending.note),
             kind=ROUND_SCHEDULED,
         )
+        # 发起前先占一个连发名额：计数要等回复真的发出后才加，不占的话同一
+        # 会话多个唤醒同时到点会全部投出去，突破「最多连发 2 条」
+        self.reserve_proactive(pending.platform_id, pending.umo)
         if not await self._deliver(wake_round):
+            self.release_proactive(pending.platform_id, pending.umo)
             # 投不出去就往后挪，不消费次数也不记“被唤醒”
             try:
                 self.store.reschedule_pending(
@@ -839,6 +856,78 @@ class WakeRuntime:
         except Exception:  # noqa: BLE001 - 计数读不到时照常发起这一轮
             logger.warning(LOG_PREFIX + "读取连发计数失败，按 0 处理")
             return 0
+
+    # -------------------------------------------------------- 连发名额
+
+    def proactive_streak(self, platform_id: str, umo: str) -> int:
+        """连发上限用的条数：状态库里的计数 + 已经发起、还没确认发出的预留。"""
+        return self._send_streak(platform_id, umo) + self._reserved_count(
+            platform_id, umo
+        )
+
+    def reserve_proactive(self, platform_id: str, umo: str) -> None:
+        """发起一条主动消息前占住一个名额，确认发出时再转成计数。"""
+        key = (str(platform_id or ""), str(umo or ""))
+        self._prune_reserved()
+        self._proactive_reserved.setdefault(key, []).append(self.clock())
+
+    def release_proactive(self, platform_id: str, umo: str) -> None:
+        """撤掉一个预留：这条没发出去，或者已经转成状态库里的计数。"""
+        key = (str(platform_id or ""), str(umo or ""))
+        stamps = self._proactive_reserved.get(key)
+        if not stamps:
+            return
+        stamps.pop()
+        if not stamps:
+            self._proactive_reserved.pop(key, None)
+
+    def confirm_proactive(self, platform_id: str, umo: str) -> None:
+        """预留转成计数：先写库 +1，成功后再撤预留。
+
+        写库失败时把预留留着（到期自动作废）：宁可少发一条，也不在计数
+        丢了以后还继续连发。
+        """
+        try:
+            self.store.bump_send_streak(platform_id, umo)
+        except Exception:  # noqa: BLE001 - 已发出的消息不受影响
+            logger.warning(LOG_PREFIX + "写入连发计数失败")
+            return
+        self.release_proactive(platform_id, umo)
+
+    def _reserved_count(self, platform_id: str, umo: str) -> int:
+        self._prune_reserved()
+        key = (str(platform_id or ""), str(umo or ""))
+        return len(self._proactive_reserved.get(key, ()))
+
+    def _prune_reserved(self) -> None:
+        """丢掉过期的预留；合成事件被管道静默丢掉时就靠它解封。"""
+        now = self.clock()
+        for key in list(self._proactive_reserved):
+            stamps = [
+                ts
+                for ts in self._proactive_reserved[key]
+                if now - ts <= PROACTIVE_RESERVE_SECONDS
+            ]
+            if stamps:
+                self._proactive_reserved[key] = stamps
+            else:
+                self._proactive_reserved.pop(key, None)
+
+    def _record_unanswered(self, pending: PendingWake) -> bool:
+        """记一条「对方没回，跳过」；写不进去时返回 False，由调用方下次再试。"""
+        try:
+            self.store.record_action(
+                ACTION_WAKE_UNANSWERED,
+                ts=self.clock(),
+                platform_id=pending.platform_id,
+                umo=pending.umo,
+                peer_name=_peer_of(self.store, pending),
+                reason="对方没回，跳过",
+            )
+        except Exception:  # noqa: BLE001 - 下次 tick 再记，别悄悄丢掉
+            logger.warning(LOG_PREFIX + "跳过唤醒的行动记录没写进去，下次再试")
+            return False
+        return True
 
     async def _deliver(self, wake_round: WakeRound) -> bool:
         try:
