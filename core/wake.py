@@ -21,6 +21,8 @@
 上限（PLAN 3.13.6）：每个会话最多挂 3 个唤醒，同一个机器人最多 10 个；
 不定时唤醒一次最多 5 次，区间不超过 24 小时。重复次数算在一条记录里，
 具体时刻在排的时候按区间分桶随机挑好，存在 meta 里，重启后照原计划醒。
+对方一直没回、连发计数已经到 ``MAX_UNANSWERED_SENDS`` 时，到点的唤醒
+不发起这一轮，只记一条「对方没回，跳过」；不定时唤醒的这一次照样算用掉。
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from .store import (
     ACTION_WAKE,
     ACTION_WAKE_CANCEL,
     ACTION_WAKE_LATER,
+    ACTION_WAKE_UNANSWERED,
     ACTION_WOKEN,
     PendingWake,
     StateStore,
@@ -71,6 +74,9 @@ MAX_PENDING_PER_SESSION = 3
 MAX_PENDING_GLOBAL = 10
 MAX_REPEAT_TIMES = 5
 MAX_WINDOW_SECONDS = 24 * 3600
+# 对方一直没回时，对同一个人最多连发几条主动消息（PLAN 3.13.6）：
+# wake_send 与自我唤醒那一轮在原会话里发出的回复合计计数。
+MAX_UNANSWERED_SENDS = 2
 
 # 后台定时任务的节奏：没有到点项时最多睡这么久，有到点项时贴着到点时间醒
 DEFAULT_TICK_SECONDS = 60.0
@@ -670,6 +676,20 @@ class WakeRuntime:
             logger.info(LOG_PREFIX + "到点的唤醒目标已被拉黑，取消这一条")
             self._finish_pending(pending)
             return
+        if self._send_streak(pending.platform_id, pending.umo) >= MAX_UNANSWERED_SENDS:
+            # 对方一直没回、主动消息已经连发到上限：这一轮不发起，只记一条
+            # 行动。不定时唤醒的这一次同样算用掉，剩下的次数照常挂着。
+            logger.info(LOG_PREFIX + "连发已满，跳过到点的唤醒")
+            self._mark_pending_fired(pending.id, pending.repeat_done)
+            self._record(
+                ACTION_WAKE_UNANSWERED,
+                platform_id=pending.platform_id,
+                umo=pending.umo,
+                peer_name=_peer_of(self.store, pending),
+                reason="对方没回，跳过",
+            )
+            self._consume_pending(pending)
+            return
         peer_name = _peer_of(self.store, pending)
         if self.is_sleeping(pending.platform_id):
             # 约好的唤醒也是一种叫醒：先把这台机器人的睡眠状态收掉，未读一起提
@@ -811,6 +831,14 @@ class WakeRuntime:
         except Exception:  # noqa: BLE001 - 状态库出错时别把唤醒全停掉
             logger.warning(LOG_PREFIX + "读取黑名单失败，按未拉黑处理")
             return False
+
+    def _send_streak(self, platform_id: str, umo: str) -> int:
+        """这个会话的连发计数；读不出来按 0 处理，宁可多醒一轮也不吞唤醒。"""
+        try:
+            return int(self.store.get_send_streak(platform_id, umo))
+        except Exception:  # noqa: BLE001 - 计数读不到时照常发起这一轮
+            logger.warning(LOG_PREFIX + "读取连发计数失败，按 0 处理")
+            return 0
 
     async def _deliver(self, wake_round: WakeRound) -> bool:
         try:

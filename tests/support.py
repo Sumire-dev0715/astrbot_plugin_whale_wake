@@ -289,9 +289,10 @@ class StubMessage:
 
 
 class FakeRequest:
-    def __init__(self, system_prompt: str = ""):
+    def __init__(self, system_prompt: str = "", func_tool=None):
         self.system_prompt = system_prompt
         self.extra_user_content_parts: list = []
+        self.func_tool = func_tool
 
 
 def make_plugin(tmp_path: Path, *, context=None, **config) -> PluginClass:

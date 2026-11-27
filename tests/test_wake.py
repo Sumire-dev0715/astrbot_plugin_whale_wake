@@ -16,11 +16,14 @@ from support import (
     PluginClass,
     make_plugin,
     main,
+    new_run_context,
     prompts,
     run,
     start_wake_rounds,
     star_tools,
+    store,
     wake,
+    wake_event,
 )
 
 
@@ -606,3 +609,119 @@ def test_blocked_pending_is_cancelled_at_due_time(tmp_path):
 
     assert star_tools.committed_events == []
     assert plugin.store.list_pending() == []
+
+
+def test_scheduled_wake_reply_counts_toward_the_streak(tmp_path):
+    """自我唤醒在原会话发出的回复算连发；到第 3 次时不再发起这一轮。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    event = FakeEvent(sender_id="123", name="小林")
+    umo = event.unified_msg_origin
+
+    for expected in (1, 2):
+        run(plugin.wake_later(event, minutes=1, note="看看他"))
+        pending = plugin.store.list_pending()[0]
+        clock.value = pending.due_at
+        run(plugin.wake_runtime.tick())
+
+        assert len(star_tools.committed_events) == expected
+        synthetic = wake_event(star_tools.committed_events[-1])
+        run(plugin.remember_turn_start(synthetic, new_run_context()[0]))
+        run(plugin.release_after_message(synthetic))
+        assert plugin.store.get_send_streak("Bot-A", umo) == expected
+
+    # 已经连发 2 条、对方没回：第 3 次到点不发起，只记一条行动
+    run(plugin.wake_later(event, minutes=1, note="第三次"))
+    pending = plugin.store.list_pending()[0]
+    clock.value = pending.due_at
+    run(plugin.wake_runtime.tick())
+
+    assert len(star_tools.committed_events) == 2
+    assert plugin.store.list_pending() == []
+    skipped = [
+        record
+        for record in plugin.store.query_actions()
+        if record.action == store.ACTION_WAKE_UNANSWERED
+    ]
+    assert len(skipped) == 1
+    assert skipped[0].label == "跳过唤醒"
+    assert skipped[0].reason == "对方没回，跳过"
+    assert "对方没回，跳过" in store.format_action(skipped[0])
+    assert skipped[0].umo == umo
+
+
+def test_skipped_window_wake_consumes_one_and_keeps_the_rest(tmp_path):
+    """不定时唤醒里被跳过的那一次算用掉，剩下的次数照常挂着。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    plugin.wake_runtime.rand = lambda low, high: high
+    event = FakeEvent(sender_id="123", name="小林")
+    umo = event.unified_msg_origin
+    run(
+        plugin.wake_later(
+            event, window_minutes=3, times=3, note="随机醒"
+        )
+    )
+    pending = plugin.store.list_pending()[0]
+    times = plugin.wake_runtime._load_pending_times(pending.id)
+    assert times is not None
+    assert [round(item - 1_000_000) for item in times] == [60, 120, 180]
+    plugin.store.bump_send_streak("Bot-A", umo)
+    plugin.store.bump_send_streak("Bot-A", umo)
+
+    clock.value = times[0]
+    run(plugin.wake_runtime.tick())
+
+    assert star_tools.committed_events == []
+    still = plugin.store.list_pending()
+    assert len(still) == 1
+    assert still[0].repeat_done == 1  # 这一次算用掉
+    assert still[0].due_at == times[1]
+    assert len(
+        [
+            record
+            for record in plugin.store.query_actions()
+            if record.action == store.ACTION_WAKE_UNANSWERED
+        ]
+    ) == 1
+
+    # 对方回了，计数清零：剩下两次照常醒
+    plugin.store.reset_send_streak("Bot-A", umo)
+    clock.value = times[1]
+    run(plugin.wake_runtime.tick())
+    assert len(star_tools.committed_events) == 1
+    still = plugin.store.list_pending()
+    assert len(still) == 1
+    assert still[0].repeat_done == 2
+    assert still[0].due_at == times[2]
+
+    clock.value = times[2]
+    run(plugin.wake_runtime.tick())
+    assert len(star_tools.committed_events) == 2
+    assert plugin.store.list_pending() == []
+
+
+def test_unread_wake_reply_does_not_count_as_an_unanswered_send(tmp_path):
+    """睡醒回未读是对方发过消息后的回应，不记连发（门卫已把计数清零）。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    umo = "Bot-A:FriendMessage:123"
+    plugin.store.bump_send_streak("Bot-A", umo)
+    plugin.store.bump_send_streak("Bot-A", umo)
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
+    assert plugin.store.get_send_streak("Bot-A", umo) == 0
+    star_tools.reset()
+
+    run(plugin.wake_runtime.wake("测试醒来"))
+
+    assert len(star_tools.committed_events) == 1
+    synthetic = wake_event(star_tools.committed_events[0])
+    assert "你刚醒，这里有 1 条未读" in synthetic.message_str
+    run(plugin.remember_turn_start(synthetic, new_run_context()[0]))
+    run(plugin.release_after_message(synthetic))
+
+    assert plugin.store.get_send_streak("Bot-A", umo) == 0

@@ -37,13 +37,15 @@ BRIEF_FIELD_CHARS = 6
 PEER_META_PREFIX = "peer:"
 
 # 3.13.6 列出的全部动作。醒来、睡下、不回、约唤醒、取消唤醒、被唤醒、
-# 主动发消息、拉黑、解除拉黑都由对应路径写入。
+# 主动发消息、拉黑、解除拉黑都由对应路径写入。另加唤醒跳过：对方一直没回、
+# 连发已满时，到点的自我唤醒不发起（见 3.13.6 的连发限制）。
 ACTION_WAKE = "wake"
 ACTION_SLEEP = "sleep"
 ACTION_SKIP = "skip"
 ACTION_WAKE_LATER = "wake_later"
 ACTION_WAKE_CANCEL = "wake_cancel"
 ACTION_WOKEN = "woken"
+ACTION_WAKE_UNANSWERED = "wake_unanswered"
 ACTION_SEND = "send"
 ACTION_BLOCK = "block"
 ACTION_UNBLOCK = "unblock"
@@ -55,6 +57,7 @@ ACTION_LABELS = {
     ACTION_WAKE_LATER: "约唤醒",
     ACTION_WAKE_CANCEL: "取消唤醒",
     ACTION_WOKEN: "被唤醒",
+    ACTION_WAKE_UNANSWERED: "跳过唤醒",
     ACTION_SEND: "主动发消息",
     ACTION_BLOCK: "拉黑",
     ACTION_UNBLOCK: "解除拉黑",

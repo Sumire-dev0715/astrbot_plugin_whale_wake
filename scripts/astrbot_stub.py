@@ -29,6 +29,32 @@ PLUGIN_PACKAGE = "whale_wake_under_test"
 _installed = False
 
 
+class ToolSet:
+    """AstrBot ``ToolSet`` 的最小替身：按名字增删查工具。"""
+
+    def __init__(self, tools=None):
+        self.tools = list(tools or [])
+
+    def add_tool(self, tool) -> None:
+        for index, existing in enumerate(self.tools):
+            if existing.name == tool.name:
+                self.tools[index] = tool
+                return
+        self.tools.append(tool)
+
+    def remove_tool(self, name: str) -> None:
+        self.tools = [tool for tool in self.tools if tool.name != name]
+
+    def get_tool(self, name: str):
+        for tool in self.tools:
+            if tool.name == name:
+                return tool
+        return None
+
+    def empty(self) -> bool:
+        return not self.tools
+
+
 class Filter:
     """@filter 装饰器替身，把注册信息记到函数上供测试检查。"""
 
@@ -110,6 +136,8 @@ def _build_modules() -> None:
         api.logger = test_logger
     if not hasattr(api, "AstrBotConfig"):
         api.AstrBotConfig = dict
+    if not hasattr(api, "ToolSet"):
+        api.ToolSet = ToolSet
 
     event_mod = sys.modules.get("astrbot.api.event")
     if event_mod is None:
@@ -276,6 +304,7 @@ def _build_modules() -> None:
     core_mod.utils = utils_mod
 
     globals()["StarTools"] = StarTools
+    globals()["ToolSet"] = ToolSet
     globals()["session_lock_manager"] = session_lock_mod.session_lock_manager
 
 

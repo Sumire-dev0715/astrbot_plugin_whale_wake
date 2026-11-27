@@ -215,6 +215,60 @@ def test_group_message_does_not_take_lock(tmp_path):
     assert plugin.turn_lock._holds == {}
 
 
+def test_blocked_while_waiting_stops_turn_and_releases_lock(tmp_path):
+    """排队期间被拉黑：轮到它时不跑模型，放掉全局锁，后面的消息照常跑。"""
+    plugin = make_plugin(tmp_path)
+    holder = FakeEvent(sender_id="1", umo="Bot-A:FriendMessage:1")
+    queued = FakeEvent(sender_id="2", umo="Bot-A:FriendMessage:2")
+    later = FakeEvent(sender_id="3", umo="Bot-A:FriendMessage:3")
+
+    async def scenario():
+        await plugin.queue_private_turn(holder)
+        waiter = asyncio.create_task(plugin.queue_private_turn(queued))
+        await asyncio.sleep(0.02)
+        assert waiter.done() is False
+
+        # 门卫已经查过，排队窗口里被拉黑
+        await plugin.wake_block(FakeEvent(sender_id="999"), "2", "排队期间拉黑")
+        assert queued.is_stopped() is False  # 还没轮到它
+
+        plugin.turn_lock.release_current()  # 前一轮结束，放锁
+        await asyncio.wait_for(waiter, 0.5)
+
+        assert queued.is_stopped() is True  # 轮到它时停下，不跑模型
+        # 锁没有漏放：后面的人照常拿锁
+        await plugin.queue_private_turn(later)
+        assert later.is_stopped() is False
+        locked = plugin.turn_lock._locks["Bot-A"].locked()
+        plugin.turn_lock.release_current()
+        return locked
+
+    assert run(scenario()) is True
+    assert not plugin.turn_lock._locks["Bot-A"].locked()
+
+
+def test_queue_fails_open_when_blacklist_cannot_be_read(tmp_path, caplog):
+    """读不出黑名单时照门卫的做法放行并记 warning，不吞消息。"""
+    plugin = make_plugin(tmp_path)
+    event = FakeEvent(sender_id="2", umo="Bot-A:FriendMessage:2")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    plugin.store.is_blocked = boom
+    caplog.set_level(logging.WARNING)
+
+    async def scenario():
+        await plugin.queue_private_turn(event)
+        locked = plugin.turn_lock._locks["Bot-A"].locked()
+        plugin.turn_lock.release_current()
+        return locked
+
+    assert run(scenario()) is True
+    assert event.is_stopped() is False
+    assert "黑名单" in caplog.text
+
+
 def test_copied_event_gets_its_own_turn(tmp_path):
     """AstrBot 空 mention 用 copy.copy 复用事件；克隆事件必须自己排队。"""
     plugin = make_plugin(tmp_path)

@@ -27,6 +27,7 @@ import json
 import sys
 import types
 
+from astrbot.api import FunctionTool, ToolSet
 from astrbot.api.star import StarTools
 from astrbot.core.pipeline.context_utils import call_event_hook
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
@@ -90,6 +91,14 @@ class Request:
         self.system_prompt = ""
 
 
+def _tool(name):
+    return FunctionTool(
+        name=name,
+        description="",
+        parameters={"type": "object", "properties": {}},
+    )
+
+
 async def main():
     wake_round = wake_module.WakeRound(
         platform_id="Bot-A",
@@ -102,7 +111,11 @@ async def main():
     event = COMMITTED[0]
     event.plugins_name = None
     request = Request()
+    request.func_tool = ToolSet(
+        tools=[_tool("send_message_to_user"), _tool("wake_skip")]
+    )
     await call_event_hook(event, EventType.OnLLMRequestEvent, request)
+    tool_names = [tool.name for tool in request.func_tool.tools]
     forged_message = types.SimpleNamespace(
         message_id="whale-wake:deadbeef",
         sender=event.message_obj.sender,
@@ -124,6 +137,7 @@ async def main():
                 "own": plugin._is_own_wake(event),
                 "forged_own": plugin._is_own_wake(forged),
                 "guidance": "[鲸醒]" in request.system_prompt,
+                "tools": tool_names,
                 "text": event.get_message_str(),
             },
             ensure_ascii=False,
@@ -188,4 +202,6 @@ def test_synthetic_wake_round_reaches_on_llm_request():
     assert payload["own"] is True
     assert payload["forged_own"] is False
     assert payload["guidance"] is True
+    # 真实的 ToolSet 上摘掉内置工具，别的工具还在
+    assert payload["tools"] == ["wake_skip"]
     assert payload["text"].startswith("（系统提醒）")

@@ -19,7 +19,8 @@
 - 不回走 ``agent_stop_requested`` + ``on_agent_begin`` / ``on_agent_done``；
 - 全局排队在 ``on_waiting_llm_request`` 拿锁，watcher 等本事件的 pipeline
   task 结束兜底；agent 跑完且消息发出后提前放锁，避免空 mention 的 60 秒
-  会话等待白占全局锁；
+  会话等待白占全局锁；拿到锁后再查一次黑名单，排队期间被拉黑的停掉这一轮
+  并放锁，读不出黑名单时照门卫的做法放行并记 warning；
 - 唤醒走 ``StarTools.create_message`` + ``create_event``（J0 问题 2）：
   合成一个 ``message_id`` 以 ``whale-wake:`` 开头的私聊事件，正文写成
   「系统提醒」口吻，``sender`` 填目标 QQ。这样它会走完整管道，插件自己的
@@ -28,7 +29,12 @@
   拿目标会话锁（``core/session_lock.py`` 包了唯一一处非公开 import）；
 - ``wake_send`` 按 J0 问题 4 发送：先拿目标会话锁（不可重入，目标是当前
   会话时直接拒绝），按目标会话的分段设置逐段 ``context.send_message``，
-  全部发出后再补写一条以「（主动发的）」开头的 assistant 历史。
+  全部发出后再补写一条以「（主动发的）」开头的 assistant 历史；
+- 连发限制同时算 ``wake_send`` 与自我唤醒那一轮在原会话发出的回复；对方
+  一直没回、已经连发 2 条时，到点的唤醒不发起，只记一条「对方没回，跳过」；
+- 内置的 ``send_message_to_user`` 在 ``on_llm_request`` 里从这一轮的工具集
+  摘掉（私聊和群聊都摘），cron 的 ``_woke_main_agent`` 不走这个钩子，不受
+  影响；摘掉以后她发不了图片和文件，``wake_send`` 只发文字。
 
 群聊与 cron 事件一律放行，不记账。
 """
@@ -42,7 +48,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 
-from astrbot.api import AstrBotConfig, logger
+from astrbot.api import AstrBotConfig, ToolSet, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.platform import MessageMember, MessageType
@@ -66,7 +72,12 @@ from .core.store import (
     parse_time,
 )
 from .core.turn_lock import DEFAULT_LEASE, DEFAULT_WAIT_TIMEOUT, GlobalTurnLock
-from .core.wake import WakeRound, WakeRuntime
+from .core.wake import (
+    MAX_UNANSWERED_SENDS,
+    ROUND_SCHEDULED,
+    WakeRound,
+    WakeRuntime,
+)
 from .web_api import WakeDashboard
 
 PLUGIN_NAME = "astrbot_plugin_whale_wake"
@@ -77,6 +88,10 @@ CONFIG_GROUP = "wake"
 DEFAULT_WAKE_COMMAND = "/wake"
 # 门卫识别自己投的唤醒事件（J0：真实 aiocqhttp 的 message_id 是数字）
 WAKE_MESSAGE_PREFIX = "whale-wake:"
+# 合成唤醒在 on_agent_begin 时把类型记在事件上，发完消息据此决定是否记连发
+WAKE_KIND_EXTRA = "_whale_wake_round_kind"
+# 内置的主动消息工具：WebUI 关不掉，由 on_llm_request 从这一轮的工具集里摘掉
+BUILTIN_SEND_TOOL = "send_message_to_user"
 # 门卫要比 AstrBot 内置的空 mention 处理器（maxsize - 1）更早
 GATE_PRIORITY = sys.maxsize
 OUT_OF_SCOPE = "鲸醒只管私聊，群聊和 cron 事件不处理。"
@@ -103,8 +118,6 @@ MEDIA_PLACEHOLDER = {
     "Music": "[音乐]",
 }
 NON_TEXT_PLACEHOLDER = "[非文字消息]"
-# 对方一直没回时，对同一个人最多连发几条主动消息（PLAN 3.13.6）
-MAX_UNANSWERED_SENDS = 2
 # wake_send 等目标会话锁的短超时；J0 只要求"短超时"，5 秒是保守取值
 SEND_LOCK_TIMEOUT = 5.0
 # 主动发消息写进历史时的开头标记（PLAN 3.13.6）
@@ -455,11 +468,33 @@ class WhaleWakePlugin(Star):
         if not self._is_private_user_event(event):
             return
         await self.turn_lock.enter(event)
+        # 门卫查过以后还在队列里排队的消息，轮到它时再查一次黑名单：
+        # 排队窗口里被拉黑的，这一轮不跑模型，并马上放掉刚拿到的全局锁。
+        if self._is_blocked(event):
+            event.stop_event()
+            self.turn_lock.release_current()
 
     @filter.after_message_sent()
     async def release_after_message(self, event: AstrMessageEvent):
-        """消息发出后放掉全局锁；本轮 agent 还没跑完时不动。"""
+        """消息发出后记连发、放掉全局锁；本轮 agent 还没跑完时不动。"""
+        self._count_scheduled_wake_reply(event)
         self.turn_lock.release_if_agent_done()
+
+    def _count_scheduled_wake_reply(self, event: AstrMessageEvent) -> None:
+        """自我唤醒那一轮在原会话里真的发出了回复：连发计数 +1（3.13.6）。
+
+        只算 ``wake_later`` 到点的那一轮；睡醒回未读是对方发过消息后的
+        回应，门卫已经把计数清零，那一轮不计数。``wake_skip``、空回复等
+        没有发出内容的情况不会走到 ``after_message_sent``，自然也不计数。
+        """
+        if event.get_extra(WAKE_KIND_EXTRA) != ROUND_SCHEDULED:
+            return
+        try:
+            self.store.bump_send_streak(
+                event.get_platform_id(), event.unified_msg_origin
+            )
+        except Exception:  # noqa: BLE001 - 计数没加上不影响已经发出的消息
+            logger.warning(LOG_PREFIX + "写入连发计数失败")
 
     # ===================================================== 提示词与工具
 
@@ -467,11 +502,16 @@ class WhaleWakePlugin(Star):
     async def inject_private_guidance(
         self, event: AstrMessageEvent, req: ProviderRequest
     ):
-        """私聊里追加鲸醒说明与近况块；群聊与 cron 保持不变。
+        """私聊里追加鲸醒说明与近况块；并摘掉内置的 send_message_to_user。
+
+        内置的主动消息工具在 WebUI 里关不掉，私聊和群聊都从这一轮的工具集
+        里去掉（PLAN 3.13.1）；cron 的 ``_woke_main_agent`` 不走这个钩子，
+        不受影响。群聊除摘工具外保持原样。
 
         近况块和召回块放在同一个位置：本轮用户消息的 ``_no_save`` 附加内容，
         不进历史、不被压缩（PLAN 3.13.4 的近况、3.13.6 的行动记录）。
         """
+        self._strip_builtin_send_tool(req)
         if not self._is_private_user_event(event):
             return
         # 在全局队列里等过的消息，轮到它时可能已经被拉黑；进模型前再查一次，
@@ -486,6 +526,23 @@ class WhaleWakePlugin(Star):
         recent = self._recent_block(event)
         if recent:
             self._attach_temp_part(req, recent, prompts.RECENT_MARKER)
+
+    @staticmethod
+    def _strip_builtin_send_tool(req: ProviderRequest) -> None:
+        """从这一轮的工具集里去掉 send_message_to_user。
+
+        AstrBot 4.29.4 在 ``build_main_agent`` 里给每个请求单独构造
+        ToolSet（``astr_main_agent.py:658-672``），``ToolSet.remove_tool``
+        是公开方法（``agent/tool.py:111-113``）。这里仍然先复制一份再删：
+        ``build_main_agent`` 对 ``event.get_extra("provider_request")`` 的
+        请求是浅拷贝，``func_tool`` 会与同一事件里的原请求共用；复制以后
+        删工具不会改到别的请求的 ToolSet。
+        """
+        tool_set = getattr(req, "func_tool", None)
+        if tool_set is None or tool_set.get_tool(BUILTIN_SEND_TOOL) is None:
+            return
+        req.func_tool = ToolSet(tools=list(tool_set.tools))
+        req.func_tool.remove_tool(BUILTIN_SEND_TOOL)
 
     def _recent_block(self, event: AstrMessageEvent) -> str:
         """最近 5 条行动 + 睡没睡着、挂着几个唤醒；读不出来时降级显示。"""
@@ -537,6 +594,9 @@ class WhaleWakePlugin(Star):
             return
         wake_round = self._pop_wake_round(event)
         if wake_round is not None:
+            # 到点的自我唤醒在原会话里发出回复后要记连发；类型留给
+            # release_after_message 判断（回未读的那一轮不算）
+            event.set_extra(WAKE_KIND_EXTRA, wake_round.kind)
             await self.wake_runtime.round_started(wake_round)
         event.set_extra(skip_runtime.SKIP_BEGIN, skip_runtime.mark_begin(run_context))
 
