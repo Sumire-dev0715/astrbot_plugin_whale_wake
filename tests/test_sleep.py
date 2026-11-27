@@ -342,3 +342,96 @@ def test_wake_runtime_startup_catches_missed_until(tmp_path):
     ]
     assert len(records) == 1
     assert "错过" in records[0].reason
+
+
+def test_sleep_is_per_platform(tmp_path):
+    """一台机器人睡下不影响另一台：门卫、未读和醒来都按 platform_id 分。"""
+    plugin = make_plugin(tmp_path)
+    plugin.wake_runtime.sleep(
+        None, platform_id="Bot-A", umo="Bot-A:FriendMessage:1", peer_name="甲"
+    )
+    assert plugin.wake_runtime.is_sleeping("Bot-A") is True
+    assert plugin.wake_runtime.is_sleeping("Bot-B") is False
+
+    other = FakeEvent(platform_id="Bot-B", sender_id="222", message_str="B 的消息")
+    run(plugin.gate_blocked(other))
+    assert other.is_stopped() is False
+    assert plugin.store.list_unread() == []
+    assert plugin.context.conversation_manager.history(
+        other.unified_msg_origin
+    ) == []
+
+    first = FakeEvent(platform_id="Bot-A", sender_id="111", message_str="A 的消息")
+    run(plugin.gate_blocked(first))
+    assert first.is_stopped() is True
+    assert [item.platform_id for item in plugin.store.list_unread()] == ["Bot-A"]
+
+    run(
+        plugin.wake_runtime.wake(
+            "管理员唤醒", platform_id="Bot-A", umo=first.unified_msg_origin
+        )
+    )
+    assert plugin.wake_runtime.is_sleeping("Bot-A") is False
+    assert plugin.wake_runtime.is_sleeping("Bot-B") is False
+
+
+def test_waking_one_platform_does_not_take_other_unread(tmp_path):
+    plugin = make_plugin(tmp_path)
+    plugin.wake_runtime.sleep(None, platform_id="Bot-A", umo="Bot-A:FriendMessage:1")
+    plugin.wake_runtime.sleep(None, platform_id="Bot-B", umo="Bot-B:FriendMessage:2")
+    plugin.wake_runtime.mark_unread("Bot-A", "Bot-A:FriendMessage:1")
+    plugin.wake_runtime.mark_unread("Bot-B", "Bot-B:FriendMessage:2")
+    star_tools.reset()
+
+    run(
+        plugin.wake_runtime.wake(
+            "管理员唤醒", platform_id="Bot-A", umo="Bot-A:FriendMessage:1"
+        )
+    )
+
+    assert plugin.wake_runtime.is_sleeping("Bot-A") is False
+    assert plugin.wake_runtime.is_sleeping("Bot-B") is True
+    assert [item.abm.sender.user_id for item in star_tools.committed_events] == ["1"]
+    # 投出去只是入队，on_agent_begin 才清未读；Bot-B 的未读不能被这轮带走
+    run(start_wake_rounds(plugin, star_tools.committed_events))
+    assert [item.platform_id for item in plugin.store.list_unread()] == ["Bot-B"]
+
+
+def test_legacy_global_sleep_key_is_migrated(tmp_path):
+    """旧版的全局睡眠键搬到睡下时那个机器人的名下，不再影响所有机器人。"""
+    plugin = make_plugin(tmp_path)
+    plugin.store.set_meta("sleeping", "1")
+    plugin.store.set_meta("sleep_platform", "Bot-A")
+    plugin.store.set_meta("sleep_until", repr(1_000_120.0))
+
+    restarted = make_plugin(tmp_path)
+    restarted.wake_runtime.clock = FakeClock(1_000_000)
+
+    assert restarted.wake_runtime.is_sleeping("Bot-A") is True
+    assert restarted.wake_runtime.is_sleeping("Bot-B") is False
+    assert restarted.wake_runtime.sleep_until("Bot-A") == 1_000_120
+    assert restarted.store.get_meta("sleeping") == ""
+
+
+def test_backfill_failure_does_not_swallow_message(tmp_path, caplog):
+    """补历史失败时放行这条消息，而不是 stop 掉让内容彻底消失。"""
+    import logging
+
+    plugin = make_plugin(tmp_path)
+    _sleep(plugin)
+    event = FakeEvent(sender_id="123", message_str="这条不能丢")
+
+    async def fail(*_args, **_kwargs):
+        raise OSError("模拟历史写入失败")
+
+    plugin._append_history_locked = fail
+    caplog.set_level(logging.WARNING)
+
+    run(plugin.gate_blocked(event))
+
+    assert event.is_stopped() is False
+    assert plugin.store.list_unread() == []
+    assert plugin.context.conversation_manager.history(
+        event.unified_msg_origin
+    ) == []
+    assert "按正常消息放行" in caplog.text

@@ -254,3 +254,35 @@ def test_load_warns_about_webchat_platform(tmp_path, caplog):
     plugin._check_astrbot_switches()
 
     assert "webchat" in caplog.text
+
+def test_skip_cleans_abort_scaffold_when_anchor_missing(tmp_path):
+    """锚点被压缩换掉时不乱截，但 AstrBot 的两条打断脚手架和标记要处理好。"""
+    plugin = make_plugin(tmp_path)
+    event = FakeEvent()
+    run_context, begin = new_run_context()
+    event.set_extra(skip.SKIP_BEGIN, begin)
+    event.set_extra(skip.SKIP_FLAG, True)
+    system = run_context.messages[0]
+    tool_calls = run_context.messages[2]
+    tool = run_context.messages[3]
+    # 模拟压缩把当前用户消息也换掉：锚点对象与指纹都不在了
+    run_context.messages = [
+        system,
+        tool_calls,
+        tool,
+        StubMessage("user", [StubPart("Stop output.")]),
+        StubMessage("assistant", [StubPart("Output stopped.")]),
+    ]
+
+    run(plugin.rewrite_skip_turn(event, run_context, None))
+
+    assert [m.role for m in run_context.messages] == [
+        "system",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert message_text(run_context.messages[-1]) == skip.SKIP_MARKER
+    texts = "".join(message_text(m) for m in run_context.messages)
+    assert "Stop output." not in texts
+    assert "Output stopped." not in texts

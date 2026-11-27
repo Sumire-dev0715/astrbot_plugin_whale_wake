@@ -332,3 +332,18 @@ def test_send_record_survives_restart_of_store(tmp_path):
     finally:
         conn.close()
     assert row == ("send", "200", "")
+
+
+def test_send_refuses_blocked_target(tmp_path):
+    """被拉黑的人不再收到她的主动消息，也不补历史、不记连发。"""
+    plugin, manager, context = _plugin(tmp_path)
+    _chat(manager, "200")
+    run(plugin.wake_block(_event(), "200", "骚扰"))
+
+    reply = run(plugin.wake_send(_event(), "200", "这条不该发出去"))
+
+    assert "黑名单" in reply
+    assert context.sent_messages == []
+    assert manager.history(_umo("200")) == []
+    assert [record.action for record in plugin.store.query_actions()] == ["block"]
+    assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 0

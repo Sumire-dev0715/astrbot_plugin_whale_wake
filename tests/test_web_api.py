@@ -182,7 +182,7 @@ def test_cancel_rejects_bad_or_missing_ids(tmp_path):
     assert "没有这个唤醒" in missing["message"]
 
 
-def test_actions_filter_by_time_action_and_platform(tmp_path):
+def test_actions_filter_by_time_and_action(tmp_path):
     plugin, dashboard = setup(tmp_path)
     base = 1_700_000_000.0
     for platform, action, offset in (

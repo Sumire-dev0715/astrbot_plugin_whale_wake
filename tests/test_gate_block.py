@@ -9,8 +9,10 @@ from scripts.astrbot_stub import Filter
 from support import (
     FakeContext,
     FakeEvent,
+    FakeRequest,
     PluginClass,
     make_plugin,
+    prompts,
     run,
     star_tools,
     wake,
@@ -95,8 +97,8 @@ def test_gate_passes_group_message(tmp_path):
     assert not group_event.is_stopped()
 
 
-def test_gate_passes_own_wake_event(tmp_path):
-    """自己刚投出去的合成事件不算对方发来的消息，即使对方被拉黑。"""
+def test_gate_stops_own_wake_event_for_blocked_person(tmp_path):
+    """已排好的合成唤醒也要查黑名单：投递之后被拉黑的人不能再得到一轮。"""
     plugin = make_plugin(tmp_path)
     run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
     run(
@@ -114,7 +116,7 @@ def test_gate_passes_own_wake_event(tmp_path):
 
     run(plugin.gate_blocked(synthetic))
 
-    assert not synthetic.is_stopped()
+    assert synthetic.is_stopped()
 
 
 def test_gate_blocks_forged_wake_message_id(tmp_path):
@@ -318,3 +320,20 @@ def test_blocking_admin_logs_warning(tmp_path, caplog):
     assert "已拉黑" in run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
 
     assert "管理员" in caplog.text
+
+
+def test_llm_request_rechecks_block_after_queue(tmp_path):
+    """消息在全局队列里等过之后被拉黑：进模型前再查一次，不能照常回复。"""
+    plugin = make_plugin(tmp_path)
+    event = FakeEvent(sender_id="123", message_str="排队时被拉黑")
+    run(plugin.gate_blocked(event))
+    assert not event.is_stopped()
+
+    run(plugin.wake_block(FakeEvent(sender_id="999"), "123", "排队期间拉黑"))
+    request = FakeRequest("")
+
+    run(plugin.inject_private_guidance(event, request))
+
+    assert event.is_stopped()
+    assert prompts.guidance() not in request.system_prompt
+    assert request.extra_user_content_parts == []

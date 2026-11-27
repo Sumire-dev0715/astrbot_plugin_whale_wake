@@ -3,7 +3,8 @@
 纯逻辑，不依赖 AstrBot：时钟、随机数和“发起一轮”的投递函数都由调用方
 注入，测试用可控的时钟。状态全部落在 StateStore：
 
-- 睡没睡着、睡到什么时候：``meta`` 表；
+- 睡没睡着、睡到什么时候：``meta`` 表，按机器人（platform_id）各记一份，
+  旧的全局键在启动时搬到睡下时那台机器人名下；
 - 约好的唤醒：``pending_wakes`` 表，插件重启后按绝对时间恢复；
 - 睡着时收到的消息：``unread`` 表，按会话记条数与最早时间。
 
@@ -53,6 +54,12 @@ META_SLEEP_UNTIL = "sleep_until"
 META_SLEEP_PLATFORM = "sleep_platform"
 META_SLEEP_UMO = "sleep_umo"
 META_SLEEP_PEER = "sleep_peer"
+# 睡眠按机器人记（与未读/待唤醒/拉黑/连发/行动记录同一口径），
+# 键是前缀 + 平台 ID；旧版的全局键由 _migrate_legacy_sleep 搬过来。
+SLEEPING_PREFIX = "sleeping:"
+SLEEP_UNTIL_PREFIX = "sleep_until:"
+SLEEP_UMO_PREFIX = "sleep_umo:"
+SLEEP_PEER_PREFIX = "sleep_peer:"
 # 待唤醒的附加信息单独放 meta，状态库表结构沿用上一版
 PENDING_PEER_PREFIX = "pending_peer:"
 PENDING_TIMES_PREFIX = "pending_times:"
@@ -115,8 +122,11 @@ class WakeRuntime:
         self.deliver = deliver
         self.clock = clock
         self.rand = rand
-        self._sleeping = store.get_meta(META_SLEEPING) == "1"
-        self._sleep_until = _as_float(store.get_meta(META_SLEEP_UNTIL))
+        # platform_id -> 睡没睡着 / 睡到什么时候；内存缓存，state() 在门卫里高频调用
+        self._sleeping: dict[str, bool] = {}
+        self._sleep_until: dict[str, float | None] = {}
+        self._migrate_legacy_sleep()
+        self._load_sleep_state()
         self._task: asyncio.Task | None = None
         # wake() 重入会重复发起同一批未读；tick() 重入会重复消费同一条待唤醒
         self._wake_lock = asyncio.Lock()
@@ -129,20 +139,101 @@ class WakeRuntime:
 
     # ------------------------------------------------------------ 状态
 
-    def is_sleeping(self) -> bool:
-        return self._sleeping
+    def is_sleeping(self, platform_id: str = "") -> bool:
+        """这个机器人睡没睡着；不传平台时表示有没有任何一个机器人睡着。"""
+        platform_id = str(platform_id or "").strip()
+        if platform_id:
+            return bool(self._sleeping.get(platform_id, False))
+        return any(self._sleeping.values())
 
-    def sleep_until(self) -> float | None:
-        return self._sleep_until
+    def sleep_until(self, platform_id: str = "") -> float | None:
+        """这个机器人睡到什么时候；不传平台时取最早的一个（管理页显示用）。"""
+        platform_id = str(platform_id or "").strip()
+        if platform_id:
+            if not self._sleeping.get(platform_id):
+                return None
+            return self._sleep_until.get(platform_id)
+        dues = [
+            until
+            for pid, until in self._sleep_until.items()
+            if self._sleeping.get(pid) and until is not None
+        ]
+        return min(dues) if dues else None
 
-    def _set_sleeping(self, sleeping: bool, until: float | None) -> None:
-        # 先落库再改内存：写不进去时工具会报错，别让内存与状态库不一致
-        self.store.set_meta(META_SLEEPING, "1" if sleeping else "0")
+    def _migrate_legacy_sleep(self) -> None:
+        """把旧版单个全局睡眠状态搬到 sleep_platform 指定的机器人名下。
+
+        旧数据只有一个 ``sleeping`` / ``sleep_until`` 键；升级后如果还读
+        全局键，一台机器人睡下会连带影响所有机器人。搬完就删旧键，只搬一次。
+        """
+        try:
+            legacy = self.store.get_meta(META_SLEEPING)
+            if legacy != "1":
+                return
+            platform_id = self.store.get_meta(META_SLEEP_PLATFORM).strip()
+            if not platform_id:
+                return
+            until = _as_float(self.store.get_meta(META_SLEEP_UNTIL))
+            self.store.set_meta(f"{SLEEPING_PREFIX}{platform_id}", "1")
+            self.store.set_meta(
+                f"{SLEEP_UNTIL_PREFIX}{platform_id}",
+                "" if until is None else repr(float(until)),
+            )
+            self.store.set_meta(
+                f"{SLEEP_UMO_PREFIX}{platform_id}",
+                self.store.get_meta(META_SLEEP_UMO),
+            )
+            self.store.set_meta(
+                f"{SLEEP_PEER_PREFIX}{platform_id}",
+                self.store.get_meta(META_SLEEP_PEER),
+            )
+            for key in (
+                META_SLEEPING,
+                META_SLEEP_UNTIL,
+                META_SLEEP_PLATFORM,
+                META_SLEEP_UMO,
+                META_SLEEP_PEER,
+            ):
+                self.store.delete_meta(key)
+            logger.info(
+                LOG_PREFIX + f"睡眠状态已从全局键迁到机器人 {platform_id} 名下"
+            )
+        except Exception:  # noqa: BLE001 - 迁移失败不影响睡眠本身
+            logger.warning(LOG_PREFIX + "迁移旧睡眠状态失败")
+
+    def _load_sleep_state(self) -> None:
+        """从状态库读出每个机器人的睡眠状态（进程重启后恢复）。"""
+        try:
+            for key, value in self.store.list_meta(prefix=SLEEPING_PREFIX):
+                platform_id = key[len(SLEEPING_PREFIX) :]
+                if platform_id:
+                    self._sleeping[platform_id] = value == "1"
+            for key, value in self.store.list_meta(prefix=SLEEP_UNTIL_PREFIX):
+                platform_id = key[len(SLEEP_UNTIL_PREFIX) :]
+                if platform_id:
+                    self._sleep_until[platform_id] = _as_float(value)
+        except Exception:  # noqa: BLE001 - 读不出来按全体醒着处理
+            logger.warning(LOG_PREFIX + "读取睡眠状态失败")
+
+    def _set_sleeping(
+        self, platform_id: str, sleeping: bool, until: float | None
+    ) -> None:
+        # 先落库再改内存：写不进去时工具会报错，别让内存与状态库不一致。
+        # 不传平台表示"所有机器人"：只用于内部/测试的全局唤醒。
+        platform_id = str(platform_id or "").strip()
+        if not platform_id:
+            for pid in sorted(set(self._sleeping) | set(self._sleep_until)):
+                self._set_sleeping(pid, sleeping, until)
+            return
         self.store.set_meta(
-            META_SLEEP_UNTIL, "" if until is None else repr(float(until))
+            f"{SLEEPING_PREFIX}{platform_id}", "1" if sleeping else "0"
         )
-        self._sleeping = sleeping
-        self._sleep_until = until
+        self.store.set_meta(
+            f"{SLEEP_UNTIL_PREFIX}{platform_id}",
+            "" if until is None else repr(float(until)),
+        )
+        self._sleeping[platform_id] = sleeping
+        self._sleep_until[platform_id] = until
 
     # ------------------------------------------------------------ 睡下
 
@@ -155,10 +246,13 @@ class WakeRuntime:
         peer_name: str = "",
     ) -> str:
         """睡下；``until`` 为空表示一直睡到有人叫醒。"""
+        platform_id = str(platform_id or "").strip()
+        if not platform_id:
+            return "拿不到机器人标识，没法记睡眠状态。"
         if until is not None and until <= self.clock():
             return "这个时间已经过了，换一个时间再睡。"
-        already = self._sleeping
-        self._set_sleeping(True, until)
+        already = self.is_sleeping(platform_id)
+        self._set_sleeping(platform_id, True, until)
         self._remember_sleep_session(platform_id, umo, peer_name)
         reason = f"睡到 {format_ts(until)}" if until is not None else "等叫醒"
         self._record(
@@ -234,21 +328,26 @@ class WakeRuntime:
         umo: str,
         peer_name: str,
     ) -> list[WakeRound]:
-        was_sleeping = self._sleeping
-        self._set_sleeping(False, None)
-        unread_items = self.store.list_unread()
+        platform_id = str(platform_id or "").strip()
+        was_sleeping = (
+            self.is_sleeping(platform_id) if platform_id else self.is_sleeping()
+        )
+        self._set_sleeping(platform_id, False, None)
+        unread_items = self.store.list_unread(platform_id=platform_id or None)
         if not umo:
             # 到点醒来没有触发会话：优先记睡下的那个会话，其次最早未读的
-            umo = self.store.get_meta(META_SLEEP_UMO)
-            platform_id = platform_id or self.store.get_meta(META_SLEEP_PLATFORM)
-            peer_name = peer_name or self.store.get_meta(META_SLEEP_PEER)
-        if not umo and unread_items:
-            first = unread_items[0]
-            platform_id, umo, peer_name = (
-                first.platform_id,
-                first.umo,
-                first.peer_name,
-            )
+            if platform_id:
+                umo = self.store.get_meta(f"{SLEEP_UMO_PREFIX}{platform_id}")
+                peer_name = peer_name or self.store.get_meta(
+                    f"{SLEEP_PEER_PREFIX}{platform_id}"
+                )
+            if not umo and unread_items:
+                first = unread_items[0]
+                platform_id, umo, peer_name = (
+                    first.platform_id,
+                    first.umo,
+                    first.peer_name,
+                )
         self._record(
             ACTION_WAKE,
             platform_id=platform_id,
@@ -273,6 +372,14 @@ class WakeRuntime:
         rounds: list[WakeRound] = []
         now = self.clock()
         for unread in items:
+            if self._blocked(unread.platform_id, unread.umo):
+                # 拉黑后不再为这个人发起任何一轮；未读直接清掉，内容仍在
+                # 会话历史里，解封后也不会拿旧消息再打扰她。
+                try:
+                    self.store.clear_unread(unread.platform_id, unread.umo)
+                except Exception:  # noqa: BLE001 - 清不掉下次还会被过滤
+                    logger.warning(LOG_PREFIX + "清除已拉黑对象的未读失败")
+                continue
             key = (unread.platform_id, unread.umo)
             committed_at = self._inflight_unread.get(key)
             if committed_at is not None and now - committed_at < UNREAD_RETRY_SECONDS:
@@ -502,16 +609,13 @@ class WakeRuntime:
 
     async def _tick_locked(self) -> None:
         now = self.clock()
-        if (
-            self._sleeping
-            and self._sleep_until is not None
-            and self._sleep_until <= now
-        ):
-            await self.wake("睡到的时间到了")
+        for platform_id, until in list(self._sleep_until.items()):
+            if self._sleeping.get(platform_id) and until is not None and until <= now:
+                await self.wake("睡到的时间到了", platform_id=platform_id)
         for pending in self.store.list_pending():
             if pending.due_at <= now:
                 await self._fire_pending(pending, missed=False)
-        if not self._sleeping and self.unread_retry_due():
+        if not self.is_sleeping() and self.unread_retry_due():
             try:
                 if self.store.list_unread():
                     await self.retry_unread()
@@ -521,24 +625,28 @@ class WakeRuntime:
     def next_due(self) -> float | None:
         """最近一个要处理的时间点：睡到的时间或待唤醒里最早的。"""
         dues = [pending.due_at for pending in self.store.list_pending()]
-        if self._sleeping and self._sleep_until is not None:
-            dues.append(self._sleep_until)
+        dues += [
+            until
+            for platform_id, until in self._sleep_until.items()
+            if self._sleeping.get(platform_id) and until is not None
+        ]
         return min(dues) if dues else None
 
     async def _catch_up(self) -> None:
         """插件停着时到点的唤醒：补发一次，并记成错过。"""
         async with self._tick_lock:
             now = self.clock()
-            if (
-                self._sleeping
-                and self._sleep_until is not None
-                and self._sleep_until <= now
-            ):
-                await self.wake("错过的醒来时间，补醒")
+            for platform_id, until in list(self._sleep_until.items()):
+                if (
+                    self._sleeping.get(platform_id)
+                    and until is not None
+                    and until <= now
+                ):
+                    await self.wake("错过的醒来时间，补醒", platform_id=platform_id)
             for pending in self.store.list_pending():
                 if pending.due_at <= now:
                     await self._fire_pending(pending, missed=True)
-            if not self._sleeping:
+            if not self.is_sleeping():
                 try:
                     if self.store.list_unread():
                         await self.retry_unread()
@@ -554,9 +662,14 @@ class WakeRuntime:
             # 这一次已经投出去，只是推进/删除失败；只补收尾
             self._consume_pending(pending)
             return
+        if self._blocked(pending.platform_id, pending.umo):
+            # 拉黑后到点的唤醒不再投递，也不重试
+            logger.info(LOG_PREFIX + "到点的唤醒目标已被拉黑，取消这一条")
+            self._finish_pending(pending)
+            return
         peer_name = _peer_of(self.store, pending)
-        if self._sleeping:
-            # 约好的唤醒也是一种叫醒：先把睡觉状态收掉，未读一起提
+        if self.is_sleeping(pending.platform_id):
+            # 约好的唤醒也是一种叫醒：先把这台机器人的睡眠状态收掉，未读一起提
             await self.wake(
                 "补上错过的唤醒" if missed else "约好的唤醒",
                 platform_id=pending.platform_id,
@@ -687,6 +800,15 @@ class WakeRuntime:
 
     # ------------------------------------------------------------ 内部
 
+    def _blocked(self, platform_id: str, umo: str) -> bool:
+        """这个会话的对方是不是被拉黑了；读不出来按没拉黑处理（与门卫一致）。"""
+        sender_id = _sender_of(umo)
+        try:
+            return bool(self.store.is_blocked(platform_id, sender_id))
+        except Exception:  # noqa: BLE001 - 状态库出错时别把唤醒全停掉
+            logger.warning(LOG_PREFIX + "读取黑名单失败，按未拉黑处理")
+            return False
+
     async def _deliver(self, wake_round: WakeRound) -> bool:
         try:
             return bool(await self.deliver(wake_round))
@@ -697,14 +819,16 @@ class WakeRuntime:
     def _remember_sleep_session(
         self, platform_id: str, umo: str, peer_name: str
     ) -> None:
-        """记下睡下时所在的会话；记不上不影响睡眠本身。"""
-        for key, value in (
-            (META_SLEEP_PLATFORM, platform_id),
-            (META_SLEEP_UMO, umo),
-            (META_SLEEP_PEER, peer_name),
+        """记下这个机器人睡下时所在的会话；记不上不影响睡眠本身。"""
+        platform_id = str(platform_id or "").strip()
+        if not platform_id:
+            return
+        for prefix, value in (
+            (SLEEP_UMO_PREFIX, umo),
+            (SLEEP_PEER_PREFIX, peer_name),
         ):
             try:
-                self.store.set_meta(key, str(value or ""))
+                self.store.set_meta(f"{prefix}{platform_id}", str(value or ""))
             except Exception:  # noqa: BLE001
                 pass
 

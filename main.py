@@ -325,18 +325,14 @@ class WhaleWakePlugin(Star):
         """
         if not self._is_private_user_event(event):
             return
-        if self._is_own_wake(event):
-            return
-        self._remember_self_id(event)
-        try:
-            blocked = self.store.is_blocked(
-                event.get_platform_id(), event.get_sender_id()
-            )
-        except Exception:  # noqa: BLE001 - 状态库出问题不能把消息丢掉
-            logger.warning(LOG_PREFIX + "读取黑名单失败，这条消息按未拉黑处理")
-            return
-        if blocked:
+        own_wake = self._is_own_wake(event)
+        if not own_wake:
+            self._remember_self_id(event)
+        if self._is_blocked(event):
+            # 合成唤醒也要查：投递之后、开跑之前被拉黑的人不能再得到一轮
             event.stop_event()
+            return
+        if own_wake:
             return
         # 对方回了一条真实消息：记下称呼（wake_send 按称呼找人用），
         # 并把主动消息的连发计数清零（PLAN 3.13.6）。
@@ -347,13 +343,31 @@ class WhaleWakePlugin(Star):
             )
         except Exception:  # noqa: BLE001 - 计数没清掉不影响这条消息
             logger.warning(LOG_PREFIX + "清零连发计数失败")
-        if not self.wake_runtime.is_sleeping():
+        if not self.wake_runtime.is_sleeping(event.get_platform_id()):
             return
         if self._is_admin(event) and self._is_wake_command(event):
             # 唤醒指令要留给 admin_wake，不能被当成未读吞掉
             return
-        await self._backfill_sleeping_message(event)
-        event.stop_event()
+        if await self._backfill_sleeping_message(event):
+            event.stop_event()
+        else:
+            # 补历史失败：继续停住会把这条消息彻底丢掉（既不在历史里，也
+            # 不进模型）。宁可让这一条例外消息正常跑一轮，也不静默吞消息。
+            logger.warning(
+                LOG_PREFIX + "睡着时补历史失败，这条消息按正常消息放行，避免丢消息"
+            )
+
+    def _is_blocked(self, event: AstrMessageEvent) -> bool:
+        """这个人是不是被拉黑了；状态库读不出来时按未拉黑处理（与门卫一致）。"""
+        try:
+            return bool(
+                self.store.is_blocked(
+                    event.get_platform_id(), event.get_sender_id()
+                )
+            )
+        except Exception:  # noqa: BLE001 - 状态库出问题不能把消息丢掉
+            logger.warning(LOG_PREFIX + "读取黑名单失败，这条消息按未拉黑处理")
+            return False
 
     @filter.permission_type(filter.PermissionType.ADMIN, raise_error=False)
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
@@ -460,6 +474,11 @@ class WhaleWakePlugin(Star):
         """
         if not self._is_private_user_event(event):
             return
+        # 在全局队列里等过的消息，轮到它时可能已经被拉黑；进模型前再查一次，
+        # 不让排队窗口（最多 global_wait_timeout）成为绕过拉黑的口子。
+        if self._is_blocked(event):
+            event.stop_event()
+            return
         current = req.system_prompt or ""
         if prompts.MARKER not in current:
             guidance = prompts.guidance()
@@ -475,7 +494,9 @@ class WhaleWakePlugin(Star):
             pending = self.store.count_pending(platform_id=platform_id)
         except Exception:  # noqa: BLE001 - 读不到就按 0 个显示
             pending = 0
-        status = "睡着" if self.wake_runtime.is_sleeping() else "醒着"
+        status = (
+            "睡着" if self.wake_runtime.is_sleeping(platform_id) else "醒着"
+        )
         status += f"，挂着 {_pending_label(pending)} 个唤醒"
         try:
             records = self.store.query_actions(limit=5, platform_id=platform_id)
@@ -681,6 +702,12 @@ class WhaleWakePlugin(Star):
         if target_umo == event.unified_msg_origin:
             return "不能发给当前会话；直接在这轮说话就行。"
         try:
+            if self.store.is_blocked(platform_id, sender_id):
+                return "对方在黑名单里；先解除拉黑再发。"
+        except Exception:  # noqa: BLE001 - 查不了黑名单时宁可先不发
+            logger.warning(LOG_PREFIX + "读取黑名单失败，主动消息先不发")
+            return "黑名单暂时查不了，等会儿再试。"
+        try:
             streak = self.store.get_send_streak(platform_id, target_umo)
         except Exception:  # noqa: BLE001 - 读不出计数时按 0 处理
             streak = 0
@@ -782,7 +809,14 @@ class WhaleWakePlugin(Star):
             count = DEFAULT_LOG_LIMIT
         count = max(1, min(count, MAX_LOG_LIMIT))
         try:
-            records = self.store.query_actions(start_ts, end_ts, count)
+            # 只给当前机器人看自己的行动记录：记录里带会话 UMO（含对方 QQ）
+            # 和拉黑/不回的原因，跨机器人返回会把这些带进别的私聊上下文。
+            records = self.store.query_actions(
+                start_ts,
+                end_ts,
+                count,
+                platform_id=event.get_platform_id(),
+            )
         except Exception:  # noqa: BLE001 - 读不出来时别把工具异常扔给模型
             logger.warning(LOG_PREFIX + "读取行动记录失败")
             return "行动记录暂时读不出来，等会儿再试。"
@@ -930,25 +964,33 @@ class WhaleWakePlugin(Star):
         settings = settings if isinstance(settings, dict) else {}
         return settings.get("enable", True) is not False
 
-    async def _backfill_sleeping_message(self, event: AstrMessageEvent) -> None:
-        """睡着时的一条私聊：补进目标会话历史（J0 问题 4 的拿锁方式）。"""
+    async def _backfill_sleeping_message(self, event: AstrMessageEvent) -> bool:
+        """睡着时的一条私聊：补进目标会话历史并记未读；返回是否补进历史。
+
+        先写历史再记未读：两步之间进程被杀时，消息正文已经在历史里，不会
+        出现「有未读条数、却没有内容」。补历史失败时返回 False，由门卫决定
+        放行这条消息，不静默丢掉。
+        """
         platform_id = event.get_platform_id()
         umo = event.unified_msg_origin
         peer_name = event.get_sender_name() or ""
-        try:
-            self.wake_runtime.mark_unread(platform_id, umo, peer_name)
-        except Exception:  # noqa: BLE001 - 记不上未读也要把消息停住
-            logger.warning(LOG_PREFIX + "记录未读失败")
         content = self._history_content(event)
         try:
             async with acquire_lock(umo):
                 written = await self._append_history_locked(
                     umo, platform_id, "user", content
                 )
-            if not written:
-                logger.warning(LOG_PREFIX + "睡着时的消息没能补进历史")
-        except Exception:  # noqa: BLE001 - 补历史失败不能把消息放出去
+        except Exception:  # noqa: BLE001 - 补历史失败由门卫放行，避免丢消息
             logger.warning(LOG_PREFIX + "睡着时的消息没能补进历史")
+            return False
+        if not written:
+            logger.warning(LOG_PREFIX + "睡着时的消息没能补进历史")
+            return False
+        try:
+            self.wake_runtime.mark_unread(platform_id, umo, peer_name)
+        except Exception:  # noqa: BLE001 - 内容已进历史，未读记不上不影响它
+            logger.warning(LOG_PREFIX + "记录未读失败（消息已补进历史）")
+        return True
 
     async def _append_history_locked(
         self,

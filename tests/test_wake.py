@@ -62,7 +62,6 @@ def test_synthetic_round_goes_through_llm_request_and_is_distinguishable(tmp_pat
     assert plugin._is_own_wake(real) is False
 
     # 按管道的顺序走一遍：门卫先放行，on_llm_request 再注入鲸醒说明
-    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
     run(plugin.gate_blocked(synthetic))
     assert synthetic.is_stopped() is False  # 自己投的唤醒不算对方消息
     request = FakeRequest("你是小林")
@@ -573,3 +572,37 @@ def test_runtime_stop_is_idempotent(tmp_path):
         await plugin.wake_runtime.stop()
 
     run(scenario())
+
+
+def test_blocked_unread_is_not_delivered_on_wake(tmp_path):
+    """拉黑后不再为这个人发起唤醒；其他人的未读照常提。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.gate_blocked(FakeEvent(sender_id="111", message_str="甲")))
+    run(plugin.gate_blocked(FakeEvent(sender_id="222", message_str="乙")))
+    run(plugin.wake_block(FakeEvent(sender_id="999"), "111", "骚扰"))
+    star_tools.reset()
+
+    run(plugin.wake_runtime.wake("测试醒来"))
+
+    assert [item.abm.sender.user_id for item in star_tools.committed_events] == ["222"]
+    unread = plugin.store.list_unread()
+    assert [item.umo for item in unread] == ["Bot-A:FriendMessage:222"]
+
+
+def test_blocked_pending_is_cancelled_at_due_time(tmp_path):
+    """约好的唤醒到点时对方已被拉黑：不投递，也不留在待唤醒列表里。"""
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_000_000)
+    _use_clock(plugin, clock)
+    run(plugin.wake_later(FakeEvent(sender_id="123"), minutes=5, note="看看他"))
+    run(plugin.wake_block(FakeEvent(sender_id="999"), "123", "骚扰"))
+    star_tools.reset()
+
+    clock.value = 1_000_300
+    run(plugin.wake_runtime.tick())
+
+    assert star_tools.committed_events == []
+    assert plugin.store.list_pending() == []

@@ -12,7 +12,9 @@ J0 结论（ROUND7-J0-VERIFY.md 问题 1）：工具里置
 - 位置不能只记 ``len(messages)``：runner 在 ``on_agent_begin`` 之后马上按
   上下文策略截断/压缩，并把 ``run_context.messages`` 整个换成更短的列表。
   这里改为记住本轮最后一条消息（当前用户消息）的对象与指纹，收尾时按
-  对象身份、再按指纹找边界；找不到就返回 unavailable，不乱截。
+  对象身份、再按指纹找边界；找不到就不乱截，但会单独清掉 AstrBot abort
+  收尾追加的两条脚手架消息并补上「（这次我选择不回）」，免得用户没说过
+  的话进历史。
 - 模型如果在调用 wake_skip 的同一个响应里带了文字，这段文字会在工具执行
   前先发出去（PLAN 3.13.2 的重跑复核）。这时保留发出的文字，不再追加
   标记；同时把 AstrBot 的 abort 脚手架（Stop output. / Output stopped.）
@@ -31,6 +33,10 @@ from dataclasses import dataclass
 SKIP_FLAG = "_whale_skip"
 SKIP_BEGIN = "_whale_skip_begin"
 SKIP_MARKER = "（这次我选择不回）"
+# AstrBot 的 abort 收尾固定追加的两条脚手架消息
+# （tool_loop_agent_runner.py 的 USER_INTERRUPTION_REQUEST / _MESSAGE）
+ABORT_REQUEST = "Stop output."
+ABORT_MESSAGE = "Output stopped."
 
 OUTCOME_REWRITTEN = "rewritten"
 OUTCOME_KEPT_TEXT = "kept_text"
@@ -69,7 +75,10 @@ def apply(run_context, begin) -> str:
         return OUTCOME_UNAVAILABLE
     index = _locate_anchor(messages, begin)
     if index is None:
-        return OUTCOME_UNAVAILABLE
+        # 锚点被压缩换掉了：不知道本轮从哪里开始，不能乱截旧消息；但
+        # AstrBot 已经追加的 abort 脚手架必须清掉，否则用户没说过的话
+        # 会进历史，而「这次我选择不回」又没补上。
+        return _clean_abort_scaffold(messages)
 
     tail = list(messages[index:])
     sent_texts = _sent_assistant_texts(tail)
@@ -120,13 +129,34 @@ def _text_of(message) -> str:
 
 
 def _dropped_scaffold(tail: list) -> list:
-    """去掉 AstrBot abort 收尾追加的“用户打断 / Output stopped.”两条消息。"""
-    body = tail
-    if len(body) >= 2:
-        roles = [getattr(message, "role", "") for message in body[-2:]]
-        if roles == ["user", "assistant"]:
-            body = body[:-2]
-    return body
+    """去掉 AstrBot abort 收尾追加的“用户打断 / Output stopped.”两条消息。
+
+    只在文字与固定文案都对得上时才去，避免把真实的一问一答误当成脚手架。
+    """
+    if len(tail) >= 2:
+        request, response = tail[-2], tail[-1]
+        if (
+            getattr(request, "role", "") == "user"
+            and _text_of(request) == ABORT_REQUEST
+            and getattr(response, "role", "") == "assistant"
+            and _text_of(response) == ABORT_MESSAGE
+        ):
+            return tail[:-2]
+    return tail
+
+
+def _clean_abort_scaffold(messages: list) -> str:
+    """锚点找不到时只清理 abort 脚手架并补上标记，不动更早的历史。"""
+    cleaned = _dropped_scaffold(messages)
+    if len(cleaned) == len(messages):
+        # 没有 AstrBot 的脚手架：不乱动历史
+        return OUTCOME_UNAVAILABLE
+    marker = _build_assistant(SKIP_MARKER, cleaned or messages)
+    if marker is None:
+        return OUTCOME_UNAVAILABLE
+    messages[:] = cleaned
+    messages.append(marker)
+    return OUTCOME_REWRITTEN
 
 
 def _sent_assistant_texts(tail: list) -> list[str]:

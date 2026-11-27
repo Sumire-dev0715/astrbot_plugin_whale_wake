@@ -169,7 +169,9 @@ def test_wake_log_filters_by_time(tmp_path):
 
 def test_wake_log_date_only_end_includes_whole_day(tmp_path):
     plugin = make_plugin(tmp_path)
-    plugin.store.record_action(store.ACTION_UNBLOCK, ts=time.time())
+    plugin.store.record_action(
+        store.ACTION_UNBLOCK, ts=time.time(), platform_id="Bot-A"
+    )
     today = time.strftime("%Y-%m-%d", time.localtime())
 
     text = run(plugin.wake_log(FakeEvent(), today, today))
@@ -233,7 +235,11 @@ def test_unblock_action_uses_stored_blocked_name(tmp_path):
 def test_numeric_time_arguments(tmp_path):
     plugin = make_plugin(tmp_path)
     plugin.store.record_action(
-        store.ACTION_SKIP, ts=1_700_000_050.0, umo="Bot-A:FriendMessage:1", peer_name="甲"
+        store.ACTION_SKIP,
+        ts=1_700_000_050.0,
+        platform_id="Bot-A",
+        umo="Bot-A:FriendMessage:1",
+        peer_name="甲",
     )
 
     text = run(plugin.wake_log(FakeEvent(), 1_700_000_000, 1_700_000_100))
@@ -291,3 +297,32 @@ def test_schema_version_mismatch_keeps_data(tmp_path):
         conn.close()
     assert count == 1
     assert version == "99"
+
+
+def test_wake_log_only_shows_current_platform(tmp_path):
+    """wake_log 只返回当前机器人的记录，别把另一台机器人的联系人与原因带进来。"""
+    plugin = make_plugin(tmp_path)
+    base = 1_700_000_000.0
+    plugin.store.record_action(
+        store.ACTION_BLOCK,
+        ts=base,
+        platform_id="Bot-A",
+        umo="Bot-A:FriendMessage:1",
+        peer_name="甲",
+        target="1",
+        reason="甲的原因",
+    )
+    plugin.store.record_action(
+        store.ACTION_BLOCK,
+        ts=base + 1,
+        platform_id="Bot-B",
+        umo="Bot-B:FriendMessage:2",
+        peer_name="乙",
+        target="2",
+        reason="乙的原因",
+    )
+
+    text = run(plugin.wake_log(FakeEvent(platform_id="Bot-A")))
+
+    assert "甲" in text and "甲的原因" in text
+    assert "乙" not in text and "乙的原因" not in text

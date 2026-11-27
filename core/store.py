@@ -218,8 +218,19 @@ def format_action(record: ActionRecord) -> str:
 
 
 def _brief_field(text: str) -> str:
-    """截断一个字段；块的长度上限因此是固定的（PLAN 3.13.1 的 1200 字）。"""
-    value = str(text or "").strip()
+    """截断一个字段；块的长度上限因此是固定的（PLAN 3.13.1 的 1200 字）。
+
+    近况块会注入同一机器人每个私聊的提示词，而对方可以改昵称：换行、
+    制表符和尖括号/方括号都要清掉，免得在别的私聊里伪造出一行或多行。
+    """
+    value = " ".join(str(text or "").split())
+    value = (
+        value.replace("<", "＜")
+        .replace(">", "＞")
+        .replace("[", "［")
+        .replace("]", "］")
+        .replace("｜", "|")
+    )
     if len(value) <= BRIEF_FIELD_CHARS:
         return value
     return value[:BRIEF_FIELD_CHARS]

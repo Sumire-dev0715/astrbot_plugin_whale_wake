@@ -169,6 +169,9 @@ CASES = [
 ]
 
 # 在容器里执行：用 AstrBot 自己的 ResultDecorateStage.process 处理每一条样例。
+# 下面的 DRIVER 是字符串，只在一次性容器里由 AstrBot 自己的解释器执行；
+# 插件运行时不 import 这些非公开模块（J0 允许的只有 core/session_lock.py
+# 里的 session_lock_manager）。
 DRIVER = r"""
 import asyncio
 import json
