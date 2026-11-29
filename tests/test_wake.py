@@ -49,7 +49,7 @@ def test_synthetic_round_goes_through_llm_request_and_is_distinguishable(tmp_pat
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
     run(plugin.gate_blocked(FakeEvent(sender_id="123", name="小林", message_str="在吗")))
     star_tools.reset()
 
@@ -86,13 +86,13 @@ def test_synthetic_round_goes_through_llm_request_and_is_distinguishable(tmp_pat
     assert prompts.guidance() in request.system_prompt
 
 
-def test_wake_later_fires_at_the_due_time(tmp_path):
+def test_whale_schedule_wakeup_fires_at_the_due_time(tmp_path):
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
     event = FakeEvent(sender_id="123", name="小林")
 
-    reply = run(plugin.wake_later(event, minutes=5, note="看看他"))
+    reply = run(plugin.whale_schedule_wakeup(event, minutes=5, note="看看他"))
 
     assert "编号" in reply
     pending = plugin.store.list_pending()
@@ -121,14 +121,14 @@ def test_wake_later_fires_at_the_due_time(tmp_path):
     assert woken[0].reason == "约好的唤醒"
 
 
-def test_wake_later_accepts_absolute_time(tmp_path):
+def test_whale_schedule_wakeup_accepts_absolute_time(tmp_path):
     plugin = make_plugin(tmp_path)
     _use_clock(plugin, FakeClock(1_000_000))
     event = FakeEvent(sender_id="123")
     due = time.mktime(time.strptime("2030-01-01 08:00:00", "%Y-%m-%d %H:%M:%S"))
 
     reply = run(
-        plugin.wake_later(
+        plugin.whale_schedule_wakeup(
             event, at="2030-01-01 08:00:00", note="新年"
         )
     )
@@ -137,31 +137,31 @@ def test_wake_later_accepts_absolute_time(tmp_path):
     assert plugin.store.list_pending()[0].due_at == due
 
 
-def test_wake_later_rejects_past_and_ambiguous_times(tmp_path):
+def test_whale_schedule_wakeup_rejects_past_and_ambiguous_times(tmp_path):
     plugin = make_plugin(tmp_path)
     _use_clock(plugin, FakeClock(1_000_000))
     event = FakeEvent()
 
-    assert "大于 0" in run(plugin.wake_later(event, minutes=-1))
-    assert "给 at" in run(plugin.wake_later(event, minutes=0))
-    assert "只能给一个" in run(plugin.wake_later(event, minutes=5, at="2026-11-28"))
+    assert "大于 0" in run(plugin.whale_schedule_wakeup(event, minutes=-1))
+    assert "给 at" in run(plugin.whale_schedule_wakeup(event, minutes=0))
+    assert "只能给一个" in run(plugin.whale_schedule_wakeup(event, minutes=5, at="2026-11-28"))
     assert "只能给一种" in run(
-        plugin.wake_later(event, minutes=5, window_minutes=10)
+        plugin.whale_schedule_wakeup(event, minutes=5, window_minutes=10)
     )
-    assert "给 at" in run(plugin.wake_later(event))
+    assert "给 at" in run(plugin.whale_schedule_wakeup(event))
     assert plugin.store.list_pending() == []
 
 
-def test_wake_cancel_removes_pending(tmp_path):
+def test_whale_cancel_wakeup_removes_pending(tmp_path):
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
     event = FakeEvent(sender_id="123", name="小林")
-    run(plugin.wake_later(event, minutes=5, note="叫他"))
+    run(plugin.whale_schedule_wakeup(event, minutes=5, note="叫他"))
     pending_id = plugin.store.list_pending()[0].id
     star_tools.reset()
 
-    reply = run(plugin.wake_cancel(event, pending_id))
+    reply = run(plugin.whale_cancel_wakeup(event, pending_id))
 
     assert "已取消" in reply
     assert plugin.store.list_pending() == []
@@ -172,8 +172,8 @@ def test_wake_cancel_removes_pending(tmp_path):
     assert [record.action for record in records] == ["wake_cancel", "wake_later"]
     assert records[0].target == str(pending_id)
 
-    assert "没有这个唤醒" in run(plugin.wake_cancel(event, pending_id))
-    assert "编号不对" in run(plugin.wake_cancel(event, "abc"))
+    assert "没有这个唤醒" in run(plugin.whale_cancel_wakeup(event, pending_id))
+    assert "编号不对" in run(plugin.whale_cancel_wakeup(event, "abc"))
 
 
 def test_each_session_caps_at_three_pending(tmp_path):
@@ -181,15 +181,15 @@ def test_each_session_caps_at_three_pending(tmp_path):
     _use_clock(plugin, FakeClock(1_000_000))
     first = FakeEvent(sender_id="123", name="甲")
     for minutes in (10, 20, 30):
-        assert "编号" in run(plugin.wake_later(first, minutes=minutes))
+        assert "编号" in run(plugin.whale_schedule_wakeup(first, minutes=minutes))
 
-    rejected = run(plugin.wake_later(first, minutes=40))
+    rejected = run(plugin.whale_schedule_wakeup(first, minutes=40))
 
     assert "3 个" in rejected
     assert plugin.store.count_pending(umo=first.unified_msg_origin) == 3
     # 别的会话还能约
     other = FakeEvent(sender_id="456", name="乙")
-    assert "编号" in run(plugin.wake_later(other, minutes=10))
+    assert "编号" in run(plugin.whale_schedule_wakeup(other, minutes=10))
 
 
 def test_global_caps_at_ten_pending(tmp_path):
@@ -199,12 +199,12 @@ def test_global_caps_at_ten_pending(tmp_path):
     for sender_id in people:
         event = FakeEvent(sender_id=sender_id)
         for minutes in (10, 20, 30):
-            assert "编号" in run(plugin.wake_later(event, minutes=minutes))
+            assert "编号" in run(plugin.whale_schedule_wakeup(event, minutes=minutes))
     fourth = FakeEvent(sender_id="4")
-    assert "编号" in run(plugin.wake_later(fourth, minutes=10))
+    assert "编号" in run(plugin.whale_schedule_wakeup(fourth, minutes=10))
     assert plugin.store.count_pending() == 10
 
-    rejected = run(plugin.wake_later(fourth, minutes=20))
+    rejected = run(plugin.whale_schedule_wakeup(fourth, minutes=20))
 
     assert "10 个" in rejected
     assert plugin.store.count_pending() == 10
@@ -216,18 +216,18 @@ def test_irregular_wake_limits_and_repeats(tmp_path):
     event = FakeEvent(sender_id="123")
 
     assert "最多 5 次" in run(
-        plugin.wake_later(event, window_minutes=10, times=6)
+        plugin.whale_schedule_wakeup(event, window_minutes=10, times=6)
     )
     assert "24 小时" in run(
-        plugin.wake_later(event, window_minutes=24 * 60 + 1, times=2)
+        plugin.whale_schedule_wakeup(event, window_minutes=24 * 60 + 1, times=2)
     )
-    assert "同时给 window_minutes" in run(plugin.wake_later(event, times=2))
+    assert "同时给 window_minutes" in run(plugin.whale_schedule_wakeup(event, times=2))
     assert plugin.store.list_pending() == []
 
     # 随机时刻在排的时候按区间分桶挑好：同一次计划不会到最后挤在一起
     plugin.wake_runtime.rand = lambda low, high: high
     clock = plugin.wake_runtime.clock
-    reply = run(plugin.wake_later(event, window_minutes=3, times=3, note="随机醒"))
+    reply = run(plugin.whale_schedule_wakeup(event, window_minutes=3, times=3, note="随机醒"))
     assert "随机醒 3 次" in reply
     pending = plugin.store.list_pending()
     assert len(pending) == 1  # 一条记录记多次，不占三个名额
@@ -258,7 +258,7 @@ def test_new_wake_signals_the_timer(tmp_path):
     _use_clock(plugin, FakeClock(1_000_000))
     assert plugin.wake_runtime._wakeup.is_set() is False
 
-    run(plugin.wake_later(FakeEvent(sender_id="123"), minutes=5))
+    run(plugin.whale_schedule_wakeup(FakeEvent(sender_id="123"), minutes=5))
 
     assert plugin.wake_runtime._wakeup.is_set() is True
 
@@ -266,7 +266,7 @@ def test_new_wake_signals_the_timer(tmp_path):
 def test_concurrent_wake_delivers_one_round(tmp_path):
     plugin = make_plugin(tmp_path)
     _use_clock(plugin, FakeClock(1_000_000))
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
     run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
     original = plugin._commit_wake_round
 
@@ -292,7 +292,7 @@ def test_delete_failure_does_not_resend_round(tmp_path):
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
-    run(plugin.wake_later(FakeEvent(sender_id="123"), minutes=1))
+    run(plugin.whale_schedule_wakeup(FakeEvent(sender_id="123"), minutes=1))
     pending = plugin.store.list_pending()[0]
     original_delete = plugin.store.delete_pending
     failed = {"once": True}
@@ -323,7 +323,7 @@ def test_advance_failure_does_not_resend_round(tmp_path):
     _use_clock(plugin, clock)
     plugin.wake_runtime.rand = lambda low, high: low
     run(
-        plugin.wake_later(
+        plugin.whale_schedule_wakeup(
             FakeEvent(sender_id="123"), window_minutes=2, times=2, note="两次"
         )
     )
@@ -362,7 +362,7 @@ def test_reply_does_not_cancel_pending_wake(tmp_path):
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
     event = FakeEvent(sender_id="123")
-    run(plugin.wake_later(event, minutes=10))
+    run(plugin.whale_schedule_wakeup(event, minutes=10))
 
     other = FakeEvent(sender_id="123", message_str="我先回一句")
     run(plugin.gate_blocked(other))
@@ -376,8 +376,8 @@ def test_scheduled_wake_wakes_sleeping_and_mentions_unread(tmp_path):
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
     event = FakeEvent(sender_id="123", name="小林")
-    run(plugin.wake_later(event, minutes=5, note="起来看看"))
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.whale_schedule_wakeup(event, minutes=5, note="起来看看"))
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
     run(plugin.gate_blocked(FakeEvent(sender_id="123", name="小林", message_str="在吗")))
     star_tools.reset()
 
@@ -426,7 +426,7 @@ def test_failed_pending_delivery_is_kept_and_retried(tmp_path):
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
     run(
-        plugin.wake_later(
+        plugin.whale_schedule_wakeup(
             FakeEvent(sender_id="123", name="小林"), minutes=1, note="起来"
         )
     )
@@ -457,7 +457,7 @@ def test_failed_unread_delivery_is_kept_and_retried(tmp_path):
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
     run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
     star_tools.create_event_error = RuntimeError("Platform not found")
 
@@ -481,7 +481,7 @@ def test_target_session_llm_off_keeps_pending(tmp_path):
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
     plugin.context = FakeContext({"provider_settings": {"enable": False}})
-    run(plugin.wake_later(FakeEvent(sender_id="123"), minutes=1))
+    run(plugin.whale_schedule_wakeup(FakeEvent(sender_id="123"), minutes=1))
     pending = plugin.store.list_pending()[0]
 
     clock.value = pending.due_at
@@ -496,7 +496,7 @@ def test_restart_restores_pending_and_fires_missed_once(tmp_path):
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
     event = FakeEvent(sender_id="123", name="小林")
-    run(plugin.wake_later(event, minutes=5, note="起床"))
+    run(plugin.whale_schedule_wakeup(event, minutes=5, note="起床"))
     pending_id = plugin.store.list_pending()[0].id
 
     restarted = make_plugin(tmp_path)
@@ -543,7 +543,7 @@ def test_wake_command_name_is_configurable(tmp_path):
 
     # 配置的名字真的能叫醒她
     _use_clock(plugin, FakeClock(1_000_000))
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
     admin = FakeEvent(sender_id="999", admin=True, message_str="叫醒")
     run(plugin.admin_wake(admin))
     assert admin.is_stopped() is True
@@ -554,10 +554,10 @@ def test_wake_command_name_is_configurable(tmp_path):
     assert default._is_wake_command(FakeEvent(message_str="叫醒")) is False
 
 
-def test_wake_later_docstring_covers_both_modes():
-    doc = PluginClass.wake_later.__doc__ or ""
+def test_whale_schedule_wakeup_docstring_covers_both_modes():
+    doc = PluginClass.whale_schedule_wakeup.__doc__ or ""
     assert "window_minutes" in doc
-    assert "wake_cancel" in doc
+    assert "whale_cancel_wakeup" in doc
     assert "times" in doc
 
 
@@ -598,10 +598,10 @@ def test_blocked_unread_is_not_delivered_on_wake(tmp_path):
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
     run(plugin.gate_blocked(FakeEvent(sender_id="111", message_str="甲")))
     run(plugin.gate_blocked(FakeEvent(sender_id="222", message_str="乙")))
-    run(plugin.wake_block(FakeEvent(sender_id="999"), "111", "骚扰"))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="999"), "111", "骚扰"))
     star_tools.reset()
 
     run(plugin.wake_runtime.wake("测试醒来"))
@@ -616,8 +616,8 @@ def test_blocked_pending_is_cancelled_at_due_time(tmp_path):
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
-    run(plugin.wake_later(FakeEvent(sender_id="123"), minutes=5, note="看看他"))
-    run(plugin.wake_block(FakeEvent(sender_id="999"), "123", "骚扰"))
+    run(plugin.whale_schedule_wakeup(FakeEvent(sender_id="123"), minutes=5, note="看看他"))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="999"), "123", "骚扰"))
     star_tools.reset()
 
     clock.value = 1_000_300
@@ -636,7 +636,7 @@ def test_scheduled_wake_reply_counts_toward_the_streak(tmp_path):
     umo = event.unified_msg_origin
 
     for expected in (1, 2):
-        run(plugin.wake_later(event, minutes=1, note="看看他"))
+        run(plugin.whale_schedule_wakeup(event, minutes=1, note="看看他"))
         pending = plugin.store.list_pending()[0]
         clock.value = pending.due_at
         run(plugin.wake_runtime.tick())
@@ -648,7 +648,7 @@ def test_scheduled_wake_reply_counts_toward_the_streak(tmp_path):
         assert plugin.store.get_send_streak("Bot-A", umo) == expected
 
     # 已经连发 2 条、对方没回：第 3 次到点不发起，只记一条行动
-    run(plugin.wake_later(event, minutes=1, note="第三次"))
+    run(plugin.whale_schedule_wakeup(event, minutes=1, note="第三次"))
     pending = plugin.store.list_pending()[0]
     clock.value = pending.due_at
     run(plugin.wake_runtime.tick())
@@ -676,7 +676,7 @@ def test_skipped_window_wake_consumes_one_and_keeps_the_rest(tmp_path):
     event = FakeEvent(sender_id="123", name="小林")
     umo = event.unified_msg_origin
     run(
-        plugin.wake_later(
+        plugin.whale_schedule_wakeup(
             event, window_minutes=3, times=3, note="随机醒"
         )
     )
@@ -727,7 +727,7 @@ def test_unread_wake_reply_does_not_count_as_an_unanswered_send(tmp_path):
     umo = "Bot-A:FriendMessage:123"
     plugin.store.bump_send_streak("Bot-A", umo)
     plugin.store.bump_send_streak("Bot-A", umo)
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
     run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
     assert plugin.store.get_send_streak("Bot-A", umo) == 0
     star_tools.reset()
@@ -751,7 +751,7 @@ def test_wakes_due_together_do_not_exceed_the_streak(tmp_path):
     event = FakeEvent(sender_id="123", name="小林")
     umo = event.unified_msg_origin
     for _ in range(3):
-        assert "编号" in run(plugin.wake_later(event, minutes=1, note="看看他"))
+        assert "编号" in run(plugin.whale_schedule_wakeup(event, minutes=1, note="看看他"))
     assert len(plugin.store.list_pending()) == 3
 
     clock.advance(60)
@@ -774,7 +774,7 @@ def test_wakes_due_together_do_not_exceed_the_streak(tmp_path):
     assert plugin.store.get_send_streak("Bot-A", umo) == 2
     assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 2
 
-    run(plugin.wake_later(event, minutes=1, note="第四条"))
+    run(plugin.whale_schedule_wakeup(event, minutes=1, note="第四条"))
     clock.advance(60)
     run(plugin.wake_runtime.tick())
     assert len(star_tools.committed_events) == 2
@@ -788,12 +788,12 @@ def test_skipped_wake_still_wakes_a_sleeping_bot(tmp_path):
     _use_clock(plugin, clock)
     event = FakeEvent(sender_id="123", name="小林")
     umo = event.unified_msg_origin
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))  # 睡下，等叫醒
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))  # 睡下，等叫醒
     # 睡着时另一个人留了未读；她对这个会话已经连发两条、对方没回
     run(plugin.gate_blocked(FakeEvent(sender_id="456", message_str="在吗")))
     plugin.store.bump_send_streak("Bot-A", umo)
     plugin.store.bump_send_streak("Bot-A", umo)
-    run(plugin.wake_later(event, minutes=5, note="看看他"))
+    run(plugin.whale_schedule_wakeup(event, minutes=5, note="看看他"))
     star_tools.reset()
 
     clock.advance(300)
@@ -818,7 +818,7 @@ def test_skip_record_is_retried_if_it_cannot_be_written(tmp_path):
     _use_clock(plugin, clock)
     event = FakeEvent(sender_id="123", name="小林")
     umo = event.unified_msg_origin
-    run(plugin.wake_later(event, minutes=1, note="看看他"))
+    run(plugin.whale_schedule_wakeup(event, minutes=1, note="看看他"))
     plugin.store.bump_send_streak("Bot-A", umo)
     plugin.store.bump_send_streak("Bot-A", umo)
     original = plugin.store.record_action
@@ -860,7 +860,7 @@ def test_skipped_round_releases_its_reservation(tmp_path):
     event = FakeEvent(sender_id="123", name="小林")
     umo = event.unified_msg_origin
     plugin.store.bump_send_streak("Bot-A", umo)  # 已经主动发过 1 条
-    run(plugin.wake_later(event, minutes=1, note="看看他"))
+    run(plugin.whale_schedule_wakeup(event, minutes=1, note="看看他"))
     clock.advance(60)
     run(plugin.wake_runtime.tick())
 
@@ -870,12 +870,12 @@ def test_skipped_round_releases_its_reservation(tmp_path):
     run(plugin.remember_turn_start(synthetic, context))
     assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 2  # 1 + 占位
 
-    run(plugin.wake_skip(synthetic, "不想说"))
+    run(plugin.whale_skip_reply(synthetic, "不想说"))
     run(plugin.rewrite_skip_turn(synthetic, context, None))
 
     assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 1
     # 下一次到点还能发起（1 < 2），不会被上一轮的占位挡住
-    run(plugin.wake_later(event, minutes=1, note="再过一次"))
+    run(plugin.whale_schedule_wakeup(event, minutes=1, note="再过一次"))
     clock.advance(60)
     run(plugin.wake_runtime.tick())
     assert len(star_tools.committed_events) == 2
@@ -897,13 +897,13 @@ def test_stale_proactive_reservation_expires(tmp_path):
 
 
 def test_skip_with_sent_text_keeps_its_reservation(tmp_path):
-    """同一响应里先说了文字再 wake_skip：这一轮确实发了消息，名额不退回。"""
+    """同一响应里先说了文字再 whale_skip_reply：这一轮确实发了消息，名额不退回。"""
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
     event = FakeEvent(sender_id="123", name="小林")
     umo = event.unified_msg_origin
-    run(plugin.wake_later(event, minutes=1, note="看看他"))
+    run(plugin.whale_schedule_wakeup(event, minutes=1, note="看看他"))
     clock.advance(60)
     run(plugin.wake_runtime.tick())
 

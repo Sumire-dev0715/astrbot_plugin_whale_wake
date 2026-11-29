@@ -71,7 +71,7 @@ class FakeConversationManager:
     async def get_conversations(
         self, unified_msg_origin: str | None = None, platform_id: str | None = None
     ):
-        """按会话或平台列出对话；wake_send 用它确认对方私聊过。"""
+        """按会话或平台列出对话；whale_handoff_to_chat 用它确认对方私聊过。"""
         if unified_msg_origin is not None:
             cid = self._current.get(unified_msg_origin)
             if cid is None:
@@ -129,7 +129,7 @@ class FakeContext:
             else FakeConversationManager()
         )
         self.platform_manager = platform_manager
-        # wake_send 发出的消息：(umo, 纯文字)
+        # whale_handoff_to_chat 发出的消息：(umo, 纯文字)
         self.sent_messages: list[tuple[str, str]] = []
         # 发送顺序与历史写入顺序可以放进同一个列表里断言
         self.journal: list[str] = []
@@ -360,7 +360,7 @@ def new_run_context(*, with_tool_scaffold: bool = True, sent_text: str = ""):
             {
                 "id": "call-1",
                 "function": {
-                    "name": "wake_skip",
+                    "name": "whale_skip_reply",
                     "arguments": '{"reason": "%s"}' % SKIP_REASON_TEXT,
                 },
             }

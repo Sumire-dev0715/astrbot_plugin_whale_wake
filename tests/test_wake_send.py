@@ -1,9 +1,12 @@
-"""发给别的私聊（PLAN 3.13.6、3.13.7）：只能发给聊过的人、分段、补历史、连发上限。"""
+"""目标私聊异步审批后的发送、历史、锁与连发上限。"""
 
 from __future__ import annotations
 
 import asyncio
 import sqlite3
+from types import SimpleNamespace
+
+import pytest
 
 from support import (
     FakeClock,
@@ -11,12 +14,36 @@ from support import (
     FakeConversationManager,
     FakeEvent,
     astrbot_stub,
+    main,
     make_plugin,
     run,
     star_tools,
 )
 
 PLATFORM = "Bot-A"
+handoffs = astrbot_stub.import_core("handoff")
+
+
+@pytest.fixture(autouse=True)
+def review_calls(monkeypatch):
+    calls = []
+
+    async def review(context, handoff, self_id):
+        calls.append((context, handoff, self_id))
+        return handoff.intent, "aiocqhttp"
+
+    monkeypatch.setattr(handoffs, "review", review)
+    return calls
+
+
+async def _drain(plugin):
+    await asyncio.wait_for(asyncio.gather(*tuple(plugin._handoff_tasks)), timeout=2)
+
+
+async def _handoff_and_drain(plugin, event, target, intent):
+    receipt = await plugin.whale_handoff_to_chat(event, target, intent)
+    await _drain(plugin)
+    return receipt
 
 
 def _umo(sender_id: str) -> str:
@@ -43,7 +70,7 @@ def _event(sender_id: str = "123", name: str = "小周") -> FakeEvent:
     return FakeEvent(platform_id=PLATFORM, sender_id=sender_id, name=name)
 
 
-def test_send_by_qq_segments_and_backfills_history(tmp_path):
+def test_approved_reply_segments_and_backfills_history(tmp_path, monkeypatch):
     plugin, manager, context = _plugin(
         tmp_path,
         segmented={"enable": True, "interval": "0,0"},
@@ -51,9 +78,19 @@ def test_send_by_qq_segments_and_backfills_history(tmp_path):
     _chat(manager, "200")
     text = "你好。今天也不错！"
 
-    reply = run(plugin.wake_send(_event(), "200", text))
+    intent = "分享一个可转告的事实"
 
-    assert "已发给" in reply
+    async def review(review_context, handoff, self_id):
+        assert review_context is context
+        assert handoff.intent == intent
+        assert handoff.source_umo == _umo("123")
+        assert handoff.target_umo == _umo("200")
+        return text, "aiocqhttp"
+
+    monkeypatch.setattr(handoffs, "review", review)
+    reply = run(_handoff_and_drain(plugin, _event(), "200", intent))
+
+    assert "已交接" in reply
     # 按目标会话的分段设置拆开发；配置把间隔设成 0，测试不等
     assert context.sent_messages == [
         (_umo("200"), "你好。"),
@@ -71,6 +108,8 @@ def test_send_by_qq_segments_and_backfills_history(tmp_path):
     assert records[0].peer_name == ""
     raw = (plugin.data_dir / "whale_wake.sqlite3").read_bytes()
     assert text.encode() not in raw
+    assert intent.encode() not in raw
+    assert manager.history(_umo("123")) == []
 
 
 def test_send_by_name_uses_remembered_private_peer(tmp_path):
@@ -88,35 +127,36 @@ def test_send_by_name_uses_remembered_private_peer(tmp_path):
         )
     )
 
-    reply = run(plugin.wake_send(_event(name="小周"), "小林", "在吗？"))
+    reply = run(_handoff_and_drain(plugin, _event(name="小周"), "小林", "在吗？"))
 
-    assert "已发给小林" in reply
+    assert "已交接" in reply
     assert context.sent_messages == [(_umo("200"), "在吗？")]
     record = plugin.store.query_actions()[0]
     assert record.peer_name == "小林"
     assert record.target == "200"
 
 
-def test_unknown_or_never_chatted_target_is_rejected(tmp_path):
+def test_unknown_or_never_chatted_target_is_rejected(tmp_path, review_calls):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
 
-    assert "没和这个人私聊过" in run(plugin.wake_send(_event(), "999", "你好"))
-    assert "没和这个人私聊过" in run(plugin.wake_send(_event(), "没有的人", "你好"))
+    assert "没和这个人私聊过" in run(_handoff_and_drain(plugin, _event(), "999", "你好"))
+    assert "没和这个人私聊过" in run(_handoff_and_drain(plugin, _event(), "没有的人", "你好"))
     assert context.sent_messages == []
     # 昵称认识、但会话历史里没有这个人，也不能发
     plugin.store.remember_peer(PLATFORM, "300", "只有名字")
-    assert "没和这个人私聊过" in run(plugin.wake_send(_event(), "只有名字", "你好"))
+    assert "没和这个人私聊过" in run(_handoff_and_drain(plugin, _event(), "只有名字", "你好"))
     assert context.sent_messages == []
+    assert review_calls == []
 
 
 def test_target_equal_to_current_session_is_rejected(tmp_path):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "123")
 
-    reply = run(plugin.wake_send(_event("123"), "123", "你好"))
+    reply = run(_handoff_and_drain(plugin, _event("123"), "123", "你好"))
 
-    assert "当前会话" in reply
+    assert "当前私聊" in reply
     assert context.sent_messages == []
 
 
@@ -125,9 +165,9 @@ def test_streak_caps_at_two_until_the_peer_replies(tmp_path):
     _chat(manager, "200")
     event = _event()
 
-    assert "已发给" in run(plugin.wake_send(event, "200", "第一条"))
-    assert "已发给" in run(plugin.wake_send(event, "200", "第二条"))
-    refused = run(plugin.wake_send(event, "200", "第三条"))
+    assert "已交接" in run(_handoff_and_drain(plugin, event, "200", "第一条"))
+    assert "已交接" in run(_handoff_and_drain(plugin, event, "200", "第二条"))
+    refused = run(_handoff_and_drain(plugin, event, "200", "第三条"))
 
     assert "还没回" in refused
     assert len(context.sent_messages) == 2
@@ -144,8 +184,8 @@ def test_streak_caps_at_two_until_the_peer_replies(tmp_path):
             )
         )
     )
-    assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 0
-    assert "已发给" in run(plugin.wake_send(event, "200", "第四条"))
+    assert plugin.wake_runtime.proactive_streak(PLATFORM, _umo("200")) == 0
+    assert "已交接" in run(_handoff_and_drain(plugin, event, "200", "第四条"))
     assert len(context.sent_messages) == 3
 
 
@@ -167,7 +207,7 @@ def test_send_happens_before_history_write(tmp_path):
     _chat(manager, "200")
     context.journal = journal
 
-    run(plugin.wake_send(_event(), "200", "一句。两句！"))
+    run(_handoff_and_drain(plugin, _event(), "200", "一句。两句！"))
 
     assert journal == ["send", "send", "history"]
 
@@ -192,30 +232,28 @@ def test_segmentation_uses_target_session_config(tmp_path):
     )
     plugin = make_plugin(tmp_path, context=context)
 
-    run(plugin.wake_send(_event(), "200", "你好。再见！"))
+    run(_handoff_and_drain(plugin, _event(), "200", "你好。再见！"))
 
     assert context.sent_messages == [(target, "你好。再见！")]
 
 
-def test_excluded_platform_is_not_segmented(tmp_path):
-    """AstrBot 不对官方号/钉钉分段，wake_send 也照做。"""
+def test_excluded_platform_is_not_segmented(tmp_path, monkeypatch):
+    """按评估事件的平台类型决定是否分段。"""
     plugin, manager, context = _plugin(
         tmp_path, segmented={"enable": True, "interval": "0,0"}
     )
     _chat(manager, "200")
-    event = FakeEvent(
-        platform_id=PLATFORM,
-        sender_id="123",
-        name="小周",
-        platform_name="dingtalk",
-    )
 
-    run(plugin.wake_send(event, "200", "你好。再见！"))
+    async def review(context, handoff, self_id):
+        return "你好。再见！", "dingtalk"
+
+    monkeypatch.setattr(handoffs, "review", review)
+    run(_handoff_and_drain(plugin, _event(), "200", "打个招呼"))
 
     assert context.sent_messages == [(_umo("200"), "你好。再见！")]
 
 
-def test_history_backfill_survives_a_target_turn_that_saved_meanwhile(tmp_path):
+def test_history_backfill_survives_a_target_turn_that_saved_meanwhile(tmp_path, review_calls):
     """目标会话先跑完一轮并回存历史，随后补写的条目仍然在（J0 问题 4）。"""
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
@@ -236,17 +274,19 @@ def test_history_backfill_survives_a_target_turn_that_saved_meanwhile(tmp_path):
         task = asyncio.create_task(target_turn())
         await started.wait()
         plugin.send_lock_timeout = 1.0
-        send_task = asyncio.create_task(
-            plugin.wake_send(_event(), "200", "你好")
-        )
-        await asyncio.sleep(0.02)  # wake_send 正在等目标会话锁
+        receipt = await plugin.whale_handoff_to_chat(_event(), "200", "你好")
+        assert plugin._handoff_tasks
+        await asyncio.sleep(0)
+        assert review_calls == []
+        assert context.sent_messages == []
         release.set()
         await task
-        return await send_task
+        await _drain(plugin)
+        return receipt
 
     reply = asyncio.run(scenario())
 
-    assert "已发给" in reply
+    assert "已交接" in reply
     history = manager.history(_umo("200"))
     assert history[-1]["content"] == [
         {"type": "text", "text": "（主动发的）你好"}
@@ -254,7 +294,7 @@ def test_history_backfill_survives_a_target_turn_that_saved_meanwhile(tmp_path):
     assert context.sent_messages == [(_umo("200"), "你好")]
 
 
-def test_target_lock_timeout_does_not_send(tmp_path):
+def test_target_lock_timeout_does_not_send(tmp_path, review_calls):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
 
@@ -262,14 +302,15 @@ def test_target_lock_timeout_does_not_send(tmp_path):
         # 真实 AstrBot 的 acquire_lock 是 async context manager
         async with astrbot_stub.session_lock_manager.acquire_lock(_umo("200")):
             plugin.send_lock_timeout = 0.01
-            return await plugin.wake_send(_event(), "200", "你好")
+            return await _handoff_and_drain(plugin, _event(), "200", "你好")
 
     reply = asyncio.run(hold_and_send())
 
-    assert "正忙" in reply
+    assert "已交接" in reply
     assert context.sent_messages == []
     assert manager.history(_umo("200")) == []
-    assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 0
+    assert plugin.wake_runtime.proactive_streak(PLATFORM, _umo("200")) == 0
+    assert review_calls == []
 
 
 def test_send_failure_leaves_no_history_or_streak(tmp_path):
@@ -277,11 +318,11 @@ def test_send_failure_leaves_no_history_or_streak(tmp_path):
     _chat(manager, "200")
     context.send_ok = False
 
-    reply = run(plugin.wake_send(_event(), "200", "你好"))
+    reply = run(_handoff_and_drain(plugin, _event(), "200", "你好"))
 
-    assert "发不出去" in reply
+    assert "已交接" in reply
     assert manager.history(_umo("200")) == []
-    assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 0
+    assert plugin.wake_runtime.proactive_streak(PLATFORM, _umo("200")) == 0
     assert plugin.store.query_actions() == []
 
 
@@ -290,11 +331,11 @@ def test_send_exception_leaves_no_history_or_streak(tmp_path):
     _chat(manager, "200")
     context.send_error = RuntimeError("platform send failed")
 
-    reply = run(plugin.wake_send(_event(), "200", "你好"))
+    reply = run(_handoff_and_drain(plugin, _event(), "200", "你好"))
 
-    assert "发不出去" in reply
+    assert "已交接" in reply
     assert manager.history(_umo("200")) == []
-    assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 0
+    assert plugin.wake_runtime.proactive_streak(PLATFORM, _umo("200")) == 0
     assert plugin.store.query_actions() == []
 
 
@@ -305,26 +346,28 @@ def test_cleanup_removing_everything_sends_nothing(tmp_path):
     )
     _chat(manager, "200")
 
-    reply = run(plugin.wake_send(_event(), "200", "你好。"))
+    reply = run(_handoff_and_drain(plugin, _event(), "200", "你好。"))
 
-    assert "删空" in reply
+    assert "已交接" in reply
     assert context.sent_messages == []
     assert plugin.store.query_actions() == []
 
 
-def test_empty_text_is_rejected(tmp_path):
+def test_empty_intent_is_rejected(tmp_path, review_calls):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
 
-    assert "空的" in run(plugin.wake_send(_event(), "200", "   "))
+    for intent in ("   ", "字" * (handoffs.MAX_NOTE_CHARS + 1)):
+        assert "来意" in run(_handoff_and_drain(plugin, _event(), "200", intent))
     assert context.sent_messages == []
+    assert review_calls == []
 
 
 def test_send_record_survives_restart_of_store(tmp_path):
     """行动记录落库；重开 StateStore 仍只有目标，没有正文。"""
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
-    run(plugin.wake_send(_event(), "200", "不该落库的正文"))
+    run(_handoff_and_drain(plugin, _event(), "200", "不该落库的正文"))
 
     conn = sqlite3.connect(plugin.data_dir / "whale_wake.sqlite3")
     try:
@@ -340,29 +383,29 @@ def test_send_refuses_blocked_target(tmp_path):
     """被拉黑的人不再收到她的主动消息，也不补历史、不记连发。"""
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
-    run(plugin.wake_block(_event(), "200", "骚扰"))
+    run(plugin.whale_block_contact(_event(), "200", "骚扰"))
 
-    reply = run(plugin.wake_send(_event(), "200", "这条不该发出去"))
+    reply = run(_handoff_and_drain(plugin, _event(), "200", "这条不该发出去"))
 
-    assert "黑名单" in reply
+    assert "不能接收交接" in reply
     assert context.sent_messages == []
     assert manager.history(_umo("200")) == []
     assert [record.action for record in plugin.store.query_actions()] == ["block"]
-    assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 0
+    assert plugin.wake_runtime.proactive_streak(PLATFORM, _umo("200")) == 0
 
 
 def test_scheduled_wake_is_skipped_after_two_wake_sends(tmp_path):
-    """wake_send 与自我唤醒共用一个连发计数：发满 2 条后到点的唤醒不再发起。"""
+    """whale_handoff_to_chat 与自我唤醒共用一个连发计数：发满 2 条后到点的唤醒不再发起。"""
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
     clock = FakeClock(1_000_000)
     plugin.wake_runtime.clock = clock
     event = _event()
 
-    assert "已发给" in run(plugin.wake_send(event, "200", "第一条"))
-    assert "已发给" in run(plugin.wake_send(event, "200", "第二条"))
+    assert "已交接" in run(_handoff_and_drain(plugin, event, "200", "第一条"))
+    assert "已交接" in run(_handoff_and_drain(plugin, event, "200", "第二条"))
     run(
-        plugin.wake_later(
+        plugin.whale_schedule_wakeup(
             FakeEvent(platform_id=PLATFORM, sender_id="200", umo=_umo("200")),
             minutes=1,
             note="看看他",
@@ -381,15 +424,15 @@ def test_scheduled_wake_is_skipped_after_two_wake_sends(tmp_path):
     ] == ["对方没回，跳过"]
 
 
-def test_wake_send_sees_an_inflight_scheduled_wake(tmp_path):
-    """到点的唤醒已经投出去、回复还没发出时，wake_send 不能再多算一条。"""
+def test_handoff_sees_an_inflight_scheduled_wake(tmp_path):
+    """到点的唤醒已经投出去、回复还没发出时，whale_handoff_to_chat 不能再多算一条。"""
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
     clock = FakeClock(1_000_000)
     plugin.wake_runtime.clock = clock
     plugin.store.bump_send_streak(PLATFORM, _umo("200"))  # 已经 1 条没回
     run(
-        plugin.wake_later(
+        plugin.whale_schedule_wakeup(
             FakeEvent(platform_id=PLATFORM, sender_id="200", umo=_umo("200")),
             minutes=1,
             note="看看他",
@@ -400,8 +443,178 @@ def test_wake_send_sees_an_inflight_scheduled_wake(tmp_path):
     run(plugin.wake_runtime.tick())
     assert len(star_tools.committed_events) == 1  # 1 + 占位 = 2，还可以发起
 
-    reply = run(plugin.wake_send(_event(), "200", "再发一条"))
+    reply = run(_handoff_and_drain(plugin, _event(), "200", "再发一条"))
 
     assert "还没回" in reply
     assert context.sent_messages == []
     assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 1
+
+
+def test_handoff_ack_reserves_before_review_finishes(tmp_path, monkeypatch):
+    plugin, manager, context = _plugin(tmp_path)
+    target = _umo("200")
+    _chat(manager, "200")
+    plugin.store.bump_send_streak(PLATFORM, target)
+    clock = FakeClock()
+    plugin.wake_runtime.clock = clock
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def review(context, handoff, self_id):
+            started.set()
+            await release.wait()
+            return "", "aiocqhttp"
+
+        monkeypatch.setattr(handoffs, "review", review)
+        await plugin.whale_schedule_wakeup(_event("200"), minutes=1)
+        receipt = await asyncio.wait_for(
+            plugin.whale_handoff_to_chat(_event(), "200", "有可转告的事情"), 1
+        )
+        assert "已交接" in receipt
+        await asyncio.wait_for(started.wait(), 1)
+        assert context.sent_messages == []
+        assert manager.history(target) == []
+        assert plugin.store.get_send_streak(PLATFORM, target) == 1
+        assert plugin.wake_runtime.proactive_streak(PLATFORM, target) == 2
+        assert "还没回" in await plugin.whale_handoff_to_chat(_event(), "200", "又一个来意")
+        clock.advance(60)
+        await plugin.wake_runtime.tick()
+        assert star_tools.committed_events == []
+        assert plugin.store.list_pending() == []
+        release.set()
+        await _drain(plugin)
+        assert plugin._handoff_tasks == set()
+        assert plugin.wake_runtime.proactive_streak(PLATFORM, target) == 1
+        assert manager.history(target) == []
+        assert all(record.action != "send" for record in plugin.store.query_actions())
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("outcome", ["decline", "error", "timeout"])
+def test_review_failure_refunds_and_allows_retry(tmp_path, monkeypatch, outcome):
+    plugin, manager, context = _plugin(tmp_path)
+    _chat(manager, "200")
+    target = _umo("200")
+    called = []
+
+    async def failed_review(context, handoff, self_id):
+        called.append(handoff.target_umo)
+        if outcome == "timeout":
+            await asyncio.Event().wait()
+        if outcome == "error":
+            raise RuntimeError("synthetic provider failure")
+        return "", "aiocqhttp"
+
+    async def approve(context, handoff, self_id):
+        return "来自目标私聊的回复", "aiocqhttp"
+
+    async def scenario():
+        with monkeypatch.context() as patch:
+            patch.setattr(handoffs, "review", failed_review)
+            if outcome == "timeout":
+                patch.setattr(main, "HANDOFF_REVIEW_TIMEOUT", 0.02)
+            assert "已交接" in await _handoff_and_drain(plugin, _event(), "200", "来意")
+        assert called == [target]
+        assert context.sent_messages == []
+        assert manager.history(target) == []
+        assert plugin.store.query_actions() == []
+        assert plugin.wake_runtime.proactive_streak(PLATFORM, target) == 0
+        monkeypatch.setattr(handoffs, "review", approve)
+        assert "已交接" in await _handoff_and_drain(plugin, _event(), "200", "同一来意")
+        assert context.sent_messages == [(target, "来自目标私聊的回复")]
+        assert plugin.wake_runtime.proactive_streak(PLATFORM, target) == 1
+
+    run(scenario())
+
+
+def test_handoff_reviews_different_targets_one_at_a_time(tmp_path, monkeypatch):
+    plugin, manager, _ = _plugin(tmp_path)
+    _chat(manager, "200")
+    _chat(manager, "300")
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        order = []
+
+        async def review(context, handoff, self_id):
+            order.append(("start", handoff.sender_id))
+            if handoff.sender_id == "200":
+                started.set()
+                await release.wait()
+            order.append(("done", handoff.sender_id))
+            return "", "aiocqhttp"
+
+        monkeypatch.setattr(handoffs, "review", review)
+        assert "已交接" in await plugin.whale_handoff_to_chat(_event(), "200", "甲")
+        await asyncio.wait_for(started.wait(), 1)
+        assert "已交接" in await plugin.whale_handoff_to_chat(_event(), "300", "乙")
+        await asyncio.sleep(0)
+        assert order == [("start", "200")]
+        release.set()
+        await _drain(plugin)
+        assert order == [
+            ("start", "200"), ("done", "200"), ("start", "300"), ("done", "300")
+        ]
+
+    run(scenario())
+
+
+def test_review_event_cannot_handoff_again(tmp_path, review_calls):
+    plugin, manager, context = _plugin(tmp_path)
+    _chat(manager, "200")
+    event = _event()
+    event.set_extra(handoffs.EVENT_EXTRA, True)
+
+    receipt = run(_handoff_and_drain(plugin, event, "200", "递归交接"))
+
+    assert "已交接" not in receipt
+    assert review_calls == []
+    assert context.sent_messages == []
+    assert plugin.wake_runtime.proactive_streak(PLATFORM, _umo("200")) == 0
+
+
+def test_partial_delivery_records_only_published_segment(tmp_path, monkeypatch):
+    plugin, manager, context = _plugin(
+        tmp_path, segmented={"enable": True, "interval": "0,0"}
+    )
+    target = _umo("200")
+    _chat(manager, "200")
+    original_send = context.send_message
+
+    async def send(session, chain):
+        if context.sent_messages:
+            return False
+        return await original_send(session, chain)
+
+    monkeypatch.setattr(context, "send_message", send)
+    assert "已交接" in run(_handoff_and_drain(plugin, _event(), "200", "你好。再见！"))
+
+    assert context.sent_messages == [(target, "你好。")]
+    assert manager.history(target) == [
+        {"role": "assistant", "content": [{"type": "text", "text": "（主动发的）你好。"}]}
+    ]
+    assert plugin.wake_runtime.proactive_streak(PLATFORM, target) == 1
+    assert [record.action for record in plugin.store.query_actions()] == ["send"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "attrs", "expected"),
+    [
+        ('{"decision":"send","message":"  你好  "}', {}, "你好"),
+        ('{"decision":"skip","message":"不能发"}', {}, ""),
+        ('{"decision":"send","message":" "}', {}, ""),
+        ('{"decision":"send","message":["不能发"]}', {}, ""),
+        ('{"decision":"send","message":"你好","extra":true}', {}, ""),
+        ('```json\n{"decision":"send","message":"你好"}\n```', {}, ""),
+        ('{"decision":"send","message":"你好"}', {"role": "tool"}, ""),
+        ('{"decision":"send","message":"你好"}', {"tools_call_name": ["whale_handoff_to_chat"]}, ""),
+        ('{"decision":"send","message":"你好"}', {"result_chain": SimpleNamespace(chain=[object()])}, ""),
+    ],
+)
+def test_review_accepts_only_explicit_plain_text_decisions(raw, attrs, expected):
+    response = SimpleNamespace(**{"role": "assistant", "completion_text": raw, **attrs})
+    assert handoffs.accepted_reply(response) == expected

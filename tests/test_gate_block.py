@@ -40,7 +40,7 @@ def test_gate_registered_private_above_core_empty_mention():
 def test_gate_stops_blocked_private_message(tmp_path):
     plugin = make_plugin(tmp_path)
     owner = FakeEvent(sender_id="123", name="小林")
-    run(plugin.wake_block(owner, "", "骚扰"))
+    run(plugin.whale_block_contact(owner, "", "骚扰"))
 
     blocked = FakeEvent(sender_id="123", name="小林")
     run(plugin.gate_blocked(blocked))
@@ -51,7 +51,7 @@ def test_gate_stops_blocked_private_message(tmp_path):
 
 def test_gate_blocks_admin_too(tmp_path):
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123"), "", ""))
 
     blocked_admin = FakeEvent(sender_id="123", admin=True)
     run(plugin.gate_blocked(blocked_admin))
@@ -62,8 +62,8 @@ def test_gate_blocks_admin_too(tmp_path):
 def test_gate_blocks_blocked_admin_wake_command(tmp_path):
     """被拉黑的管理员发 /wake 也停在门卫，不唤醒她（J0 问题 5）。"""
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
-    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123"), "", ""))
 
     admin = FakeEvent(sender_id="123", admin=True, message_str="wake")
     run(plugin.gate_blocked(admin))
@@ -75,7 +75,7 @@ def test_gate_blocks_blocked_admin_wake_command(tmp_path):
 
 def test_gate_leaves_other_people_and_other_platforms(tmp_path):
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(platform_id="Bot-A", sender_id="123"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(platform_id="Bot-A", sender_id="123"), "", ""))
 
     other_person = FakeEvent(platform_id="Bot-A", sender_id="456")
     run(plugin.gate_blocked(other_person))
@@ -89,7 +89,7 @@ def test_gate_leaves_other_people_and_other_platforms(tmp_path):
 
 def test_gate_passes_group_message(tmp_path):
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123"), "", ""))
 
     group_event = FakeEvent(sender_id="123", private=False)
     run(plugin.gate_blocked(group_event))
@@ -100,7 +100,7 @@ def test_gate_passes_group_message(tmp_path):
 def test_gate_stops_own_wake_event_for_blocked_person(tmp_path):
     """已排好的合成唤醒也要查黑名单：投递之后被拉黑的人不能再得到一轮。"""
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123"), "", ""))
     run(
         plugin._commit_wake_round(
             wake.WakeRound(
@@ -122,7 +122,7 @@ def test_gate_stops_own_wake_event_for_blocked_person(tmp_path):
 def test_gate_blocks_forged_wake_message_id(tmp_path):
     """webchat/OpenAPI 的 message_id 由客户端给，伪造前缀不能绕过门卫。"""
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123"), "", ""))
 
     forged = FakeEvent(sender_id="123", message_id="whale-wake:deadbeef")
     run(plugin.gate_blocked(forged))
@@ -132,7 +132,7 @@ def test_gate_blocks_forged_wake_message_id(tmp_path):
 
 def test_sleeping_gate_does_not_trust_forged_wake_message_id(tmp_path):
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_sleep(FakeEvent(sender_id="999"), ""))
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
 
     forged = FakeEvent(
         sender_id="123",
@@ -158,7 +158,7 @@ def test_block_other_qq_by_number(tmp_path):
     plugin = make_plugin(tmp_path)
     owner = FakeEvent(sender_id="999")
 
-    result = run(plugin.wake_block(owner, "123", "不想理"))
+    result = run(plugin.whale_block_contact(owner, "123", "不想理"))
 
     assert "已拉黑" in result
     blocked = FakeEvent(sender_id="123")
@@ -169,20 +169,20 @@ def test_block_other_qq_by_number(tmp_path):
 def test_block_only_private_and_only_known_targets(tmp_path):
     plugin = make_plugin(tmp_path)
     group_event = FakeEvent(private=False)
-    assert "私聊" in run(plugin.wake_block(group_event, "123", ""))
+    assert "私聊" in run(plugin.whale_block_contact(group_event, "123", ""))
 
     stranger_name = FakeEvent(sender_id="999", name="小林")
-    result = run(plugin.wake_block(stranger_name, "小王", ""))
+    result = run(plugin.whale_block_contact(stranger_name, "小王", ""))
     assert "只能拉黑" in result
     assert plugin.store.is_blocked("Bot-A", "123") is False
 
 
 def test_unblock_from_another_session(tmp_path):
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(sender_id="123", name="小林"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123", name="小林"), "", ""))
 
     elsewhere = FakeEvent(sender_id="999", name="另一个人")
-    result = run(plugin.wake_unblock(elsewhere, "123"))
+    result = run(plugin.whale_unblock_contact(elsewhere, "123"))
 
     assert "已解除" in result
     assert plugin.store.is_blocked("Bot-A", "123") is False
@@ -194,9 +194,9 @@ def test_unblock_from_another_session(tmp_path):
 
 def test_unblock_by_name_from_another_session(tmp_path):
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(sender_id="123", name="小林"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123", name="小林"), "", ""))
 
-    result = run(plugin.wake_unblock(FakeEvent(sender_id="999"), "小林"))
+    result = run(plugin.whale_unblock_contact(FakeEvent(sender_id="999"), "小林"))
 
     assert "已解除" in result
     assert plugin.store.is_blocked("Bot-A", "123") is False
@@ -204,10 +204,10 @@ def test_unblock_by_name_from_another_session(tmp_path):
 
 def test_unblock_ambiguous_name_asks_for_qq(tmp_path):
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(sender_id="123", name="小林"), "", ""))
-    run(plugin.wake_block(FakeEvent(sender_id="456", name="小林"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123", name="小林"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="456", name="小林"), "", ""))
 
-    result = run(plugin.wake_unblock(FakeEvent(sender_id="999"), "小林"))
+    result = run(plugin.whale_unblock_contact(FakeEvent(sender_id="999"), "小林"))
 
     assert "不止一个" in result
     assert plugin.store.is_blocked("Bot-A", "123")
@@ -217,8 +217,8 @@ def test_unblock_ambiguous_name_asks_for_qq(tmp_path):
 def test_unblock_unknown_person(tmp_path):
     plugin = make_plugin(tmp_path)
 
-    assert "没有这个人" in run(plugin.wake_unblock(FakeEvent(), "456"))
-    assert "没有这个人" in run(plugin.wake_unblock(FakeEvent(), "查无此人"))
+    assert "没有这个人" in run(plugin.whale_unblock_contact(FakeEvent(), "456"))
+    assert "没有这个人" in run(plugin.whale_unblock_contact(FakeEvent(), "查无此人"))
     assert plugin.store.query_actions() == []
 
 
@@ -230,13 +230,13 @@ def test_no_unblock_command_in_chat(tmp_path):
         if getattr(value, "__astrbot_command__", None)
     ]
     assert commands == []
-    assert PluginClass.wake_unblock.__astrbot_llm_tool__ == "wake_unblock"
+    assert PluginClass.whale_unblock_contact.__astrbot_llm_tool__ == "whale_unblock_contact"
 
 
 def test_blocked_message_does_not_reach_command_handler(tmp_path):
     """AstrBot 在每个 handler 前检查 is_stopped；门卫停掉后指令不会执行。"""
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(sender_id="123"), "", "骚扰"))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123"), "", "骚扰"))
     calls: list[str] = []
 
     async def command_handler():
@@ -283,19 +283,19 @@ def test_cron_events_are_not_handled_or_recorded(tmp_path):
     plugin = make_plugin(tmp_path)
     cron = FakeEvent(platform_name="cron", private=True)
 
-    assert "cron" in run(plugin.wake_skip(cron, "x"))
-    assert "cron" in run(plugin.wake_block(cron, "123", "x"))
-    assert "cron" in run(plugin.wake_unblock(cron, "123"))
-    assert "cron" in run(plugin.wake_log(cron))
-    assert "cron" in run(plugin.wake_sleep(cron, ""))
-    assert "cron" in run(plugin.wake_later(cron, minutes=5))
-    assert "cron" in run(plugin.wake_cancel(cron, 1))
+    assert "cron" in run(plugin.whale_skip_reply(cron, "x"))
+    assert "cron" in run(plugin.whale_block_contact(cron, "123", "x"))
+    assert "cron" in run(plugin.whale_unblock_contact(cron, "123"))
+    assert "cron" in run(plugin.whale_list_actions(cron))
+    assert "cron" in run(plugin.whale_start_sleep(cron, ""))
+    assert "cron" in run(plugin.whale_schedule_wakeup(cron, minutes=5))
+    assert "cron" in run(plugin.whale_cancel_wakeup(cron, 1))
     assert plugin.store.query_actions() == []
     assert plugin.store.list_pending() == []
     assert plugin.store.is_blocked("Bot-A", "123") is False
 
     # 被拉黑的人由 cron 代跑时，门卫也放行
-    run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123"), "", ""))
     cron_blocked = FakeEvent(platform_name="cron", sender_id="123")
     run(plugin.gate_blocked(cron_blocked))
     assert not cron_blocked.is_stopped()
@@ -305,9 +305,9 @@ def test_numeric_targets_do_not_raise(tmp_path):
     plugin = make_plugin(tmp_path)
     owner = FakeEvent(sender_id="999", name="当前人")
 
-    assert "已拉黑" in run(plugin.wake_block(owner, 123, ""))
+    assert "已拉黑" in run(plugin.whale_block_contact(owner, 123, ""))
     assert plugin.store.is_blocked("Bot-A", "123")
-    assert "已解除" in run(plugin.wake_unblock(owner, 123))
+    assert "已解除" in run(plugin.whale_unblock_contact(owner, 123))
     assert plugin.store.is_blocked("Bot-A", "123") is False
 
 
@@ -317,7 +317,7 @@ def test_blocking_admin_logs_warning(tmp_path, caplog):
     plugin.context = FakeContext({"admins_id": ["123"]})
     caplog.set_level(logging.WARNING)
 
-    assert "已拉黑" in run(plugin.wake_block(FakeEvent(sender_id="123"), "", ""))
+    assert "已拉黑" in run(plugin.whale_block_contact(FakeEvent(sender_id="123"), "", ""))
 
     assert "管理员" in caplog.text
 
@@ -329,7 +329,7 @@ def test_llm_request_rechecks_block_after_queue(tmp_path):
     run(plugin.gate_blocked(event))
     assert not event.is_stopped()
 
-    run(plugin.wake_block(FakeEvent(sender_id="999"), "123", "排队期间拉黑"))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="999"), "123", "排队期间拉黑"))
     request = FakeRequest("")
 
     run(plugin.inject_private_guidance(event, request))

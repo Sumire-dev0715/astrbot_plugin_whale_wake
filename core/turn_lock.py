@@ -69,16 +69,18 @@ class GlobalTurnLock:
 
     async def enter(self, event) -> None:
         """为这个私聊事件拿全局回合锁；拿不到就按超时放行。"""
+        await self.enter_platform(event.get_platform_id())
+
+    async def enter_platform(self, platform_id: str) -> bool:
+        """后台交接必须拿到回合锁才可继续。"""
         task = asyncio.current_task()
         if task is None:
             logger.warning(LOG_PREFIX + "拿不到当前任务，跳过全局排队")
-            return
+            return False
         if task in self._attempted or task in self._holds:
-            # 同一事件的第二次等待：本 task 已经在排队或已持有这把锁
-            return
+            return task in self._holds
         self._attempted.add(task)
         task.add_done_callback(self._forget_task)
-        platform_id = event.get_platform_id()
         token = uuid.uuid4().hex
         try:
             await asyncio.wait_for(
@@ -91,7 +93,7 @@ class GlobalTurnLock:
                 + f"等待全局回合锁超过 {self.wait_timeout:g}s，本次先放行："
                 + platform_id
             )
-            return
+            return False
         except asyncio.CancelledError:
             # 被外部取消时不留“已经排过队”的痕迹，下一次 on_waiting 还能再拿
             self._attempted.discard(task)
@@ -108,6 +110,7 @@ class GlobalTurnLock:
         watcher.add_done_callback(
             lambda done, held_task=task: self._forget_watcher(held_task, done)
         )
+        return True
 
     def mark_agent_done(self) -> None:
         """记下本轮 agent 跑完；等消息发完（或这轮不发）再放锁。"""

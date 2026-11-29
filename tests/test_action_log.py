@@ -1,4 +1,4 @@
-"""行动记录（PLAN 3.13.6）：只记动作、不记内容，全量保留，wake_log 最多 50 条。"""
+"""行动记录（PLAN 3.13.6）：只记动作、不记内容，全量保留，whale_list_actions 最多 50 条。"""
 
 from __future__ import annotations
 
@@ -109,10 +109,10 @@ def test_action_log_has_no_message_or_memory_content(tmp_path):
     )
     event.set_extra(skip.SKIP_BEGIN, skip.mark_begin(run_context))
 
-    run(plugin.wake_skip(event, "今天累了"))
+    run(plugin.whale_skip_reply(event, "今天累了"))
     run(plugin.rewrite_skip_turn(event, run_context, None))
-    run(plugin.wake_block(event, "", "骚扰"))
-    run(plugin.wake_unblock(event, "123"))
+    run(plugin.whale_block_contact(event, "", "骚扰"))
+    run(plugin.whale_unblock_contact(event, "123"))
 
     raw = (plugin.data_dir / "whale_wake.sqlite3").read_bytes()
     assert message_text.encode() not in raw
@@ -123,7 +123,7 @@ def test_action_log_has_no_message_or_memory_content(tmp_path):
     assert all(record.ts > 0 for record in records)
 
 
-def test_actions_are_kept_and_wake_log_caps_at_50(tmp_path):
+def test_actions_are_kept_and_whale_list_actions_caps_at_50(tmp_path):
     plugin = make_plugin(tmp_path)
     base = 1_700_000_000.0
     for index in range(60):
@@ -140,12 +140,12 @@ def test_actions_are_kept_and_wake_log_caps_at_50(tmp_path):
     assert len(plugin.store.query_actions(limit=999)) == store.MAX_LOG_LIMIT
 
     event = FakeEvent()
-    lines = run(plugin.wake_log(event, "", "", 999)).splitlines()
+    lines = run(plugin.whale_list_actions(event, "", "", 999)).splitlines()
     assert len(lines) == 50
     assert "人59" in lines[0]  # 从新到旧
 
 
-def test_wake_log_filters_by_time(tmp_path):
+def test_whale_list_actions_filters_by_time(tmp_path):
     plugin = make_plugin(tmp_path)
     base = 1_700_000_000.0
     for offset in (0, 60, 120):
@@ -159,7 +159,7 @@ def test_wake_log_filters_by_time(tmp_path):
     start = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base + 30))
     end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base + 90))
 
-    text = run(plugin.wake_log(FakeEvent(), start, end))
+    text = run(plugin.whale_list_actions(FakeEvent(), start, end))
 
     assert "人60" in text
     assert "人0" not in text
@@ -167,26 +167,26 @@ def test_wake_log_filters_by_time(tmp_path):
     assert len(text.splitlines()) == 1
 
 
-def test_wake_log_date_only_end_includes_whole_day(tmp_path):
+def test_whale_list_actions_date_only_end_includes_whole_day(tmp_path):
     plugin = make_plugin(tmp_path)
     plugin.store.record_action(
         store.ACTION_UNBLOCK, ts=time.time(), platform_id="Bot-A"
     )
     today = time.strftime("%Y-%m-%d", time.localtime())
 
-    text = run(plugin.wake_log(FakeEvent(), today, today))
+    text = run(plugin.whale_list_actions(FakeEvent(), today, today))
 
     assert "解除拉黑" in text
 
 
-def test_wake_log_rejects_bad_time_and_empty_range(tmp_path):
+def test_whale_list_actions_rejects_bad_time_and_empty_range(tmp_path):
     plugin = make_plugin(tmp_path)
 
-    bad = run(plugin.wake_log(FakeEvent(), "昨天", ""))
+    bad = run(plugin.whale_list_actions(FakeEvent(), "昨天", ""))
     assert "看不懂" in bad
-    reversed_range = run(plugin.wake_log(FakeEvent(), "2026-11-28", "2026-11-27"))
+    reversed_range = run(plugin.whale_list_actions(FakeEvent(), "2026-11-28", "2026-11-27"))
     assert "晚于" in reversed_range
-    empty = run(plugin.wake_log(FakeEvent(), "", ""))
+    empty = run(plugin.whale_list_actions(FakeEvent(), "", ""))
     assert "没有行动记录" in empty
 
 
@@ -194,14 +194,14 @@ def test_tools_refuse_group_chat(tmp_path):
     plugin = make_plugin(tmp_path)
     group_event = FakeEvent(private=False)
 
-    assert "私聊" in run(plugin.wake_skip(group_event, "x"))
-    assert "私聊" in run(plugin.wake_block(group_event, "123", "x"))
-    assert "私聊" in run(plugin.wake_unblock(group_event, "123"))
-    assert "私聊" in run(plugin.wake_send(group_event, "123", "你好"))
-    assert "私聊" in run(plugin.wake_log(group_event))
-    assert "私聊" in run(plugin.wake_sleep(group_event, ""))
-    assert "私聊" in run(plugin.wake_later(group_event, minutes=5))
-    assert "私聊" in run(plugin.wake_cancel(group_event, 1))
+    assert "私聊" in run(plugin.whale_skip_reply(group_event, "x"))
+    assert "私聊" in run(plugin.whale_block_contact(group_event, "123", "x"))
+    assert "私聊" in run(plugin.whale_unblock_contact(group_event, "123"))
+    assert "私聊" in run(plugin.whale_handoff_to_chat(group_event, "123", "你好"))
+    assert "私聊" in run(plugin.whale_list_actions(group_event))
+    assert "私聊" in run(plugin.whale_start_sleep(group_event, ""))
+    assert "私聊" in run(plugin.whale_schedule_wakeup(group_event, minutes=5))
+    assert "私聊" in run(plugin.whale_cancel_wakeup(group_event, 1))
     assert plugin.store.query_actions() == []
     assert plugin.store.list_pending() == []
 
@@ -210,8 +210,8 @@ def test_block_and_unblock_actions_name_the_blocked_person(tmp_path):
     """按 QQ 拉黑别人时，行动记录不能把当前对话者写成被拉黑对象。"""
     plugin = make_plugin(tmp_path)
     current = FakeEvent(sender_id="999", name="当前人")
-    run(plugin.wake_block(current, "123", "骚扰"))
-    run(plugin.wake_unblock(current, "123"))
+    run(plugin.whale_block_contact(current, "123", "骚扰"))
+    run(plugin.whale_unblock_contact(current, "123"))
 
     records = plugin.store.query_actions()
     assert [record.action for record in records] == ["unblock", "block"]
@@ -223,8 +223,8 @@ def test_block_and_unblock_actions_name_the_blocked_person(tmp_path):
 
 def test_unblock_action_uses_stored_blocked_name(tmp_path):
     plugin = make_plugin(tmp_path)
-    run(plugin.wake_block(FakeEvent(sender_id="123", name="小林"), "", ""))
-    run(plugin.wake_unblock(FakeEvent(sender_id="999", name="另一个人"), "小林"))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="123", name="小林"), "", ""))
+    run(plugin.whale_unblock_contact(FakeEvent(sender_id="999", name="另一个人"), "小林"))
 
     unblock = plugin.store.query_actions()[0]
     assert unblock.action == "unblock"
@@ -242,7 +242,7 @@ def test_numeric_time_arguments(tmp_path):
         peer_name="甲",
     )
 
-    text = run(plugin.wake_log(FakeEvent(), 1_700_000_000, 1_700_000_100))
+    text = run(plugin.whale_list_actions(FakeEvent(), 1_700_000_000, 1_700_000_100))
 
     assert "甲" in text
     assert store.parse_time(1_700_000_000) == 1_700_000_000.0
@@ -258,15 +258,15 @@ def test_action_log_failures_do_not_break_the_turn(tmp_path, caplog):
     plugin.store.record_action = boom
     caplog.set_level(logging.WARNING)
 
-    assert "已记录" in run(plugin.wake_skip(event, "x"))
+    assert "已记录" in run(plugin.whale_skip_reply(event, "x"))
     assert event.get_extra("agent_stop_requested") is True
     assert "行动记录写入失败" in caplog.text
 
     plugin.store.query_actions = boom
-    assert "读不出来" in run(plugin.wake_log(event))
+    assert "读不出来" in run(plugin.whale_list_actions(event))
 
     plugin.store.add_block = boom
-    assert "写不进去" in run(plugin.wake_block(event, "", ""))
+    assert "写不进去" in run(plugin.whale_block_contact(event, "", ""))
 
 
 def test_schema_version_mismatch_keeps_data(tmp_path):
@@ -299,8 +299,8 @@ def test_schema_version_mismatch_keeps_data(tmp_path):
     assert version == "99"
 
 
-def test_wake_log_only_shows_current_platform(tmp_path):
-    """wake_log 只返回当前机器人的记录，别把另一台机器人的联系人与原因带进来。"""
+def test_whale_list_actions_only_shows_current_platform(tmp_path):
+    """whale_list_actions 只返回当前机器人的记录，别把另一台机器人的联系人与原因带进来。"""
     plugin = make_plugin(tmp_path)
     base = 1_700_000_000.0
     plugin.store.record_action(
@@ -322,7 +322,7 @@ def test_wake_log_only_shows_current_platform(tmp_path):
         reason="乙的原因",
     )
 
-    text = run(plugin.wake_log(FakeEvent(platform_id="Bot-A")))
+    text = run(plugin.whale_list_actions(FakeEvent(platform_id="Bot-A")))
 
     assert "甲" in text and "甲的原因" in text
     assert "乙" not in text and "乙的原因" not in text

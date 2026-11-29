@@ -205,13 +205,13 @@ class WakeDashboard:
         record = self.plugin.store.get_block(platform_id, sender_id)
         if record is None:
             raise ApiError("黑名单里没有这个人。")
-        if not await self.plugin.unblock_peer(platform_id, sender_id):
+        if not await self.plugin._unblock_peer(platform_id, sender_id):
             raise ApiError("黑名单里没有这个人。")
         name = record.peer_name or sender_id
         return _ok({"message": f"已解除 {name} 的拉黑。"})
 
     async def cancel_wake(self) -> dict:
-        """按编号取消一条待唤醒；和 wake_cancel 工具走同一套逻辑。"""
+        """按编号取消一条待唤醒；和 whale_cancel_wakeup 工具走同一套逻辑。"""
         body = await _body()
         try:
             pending_id = int(body.get("id"))

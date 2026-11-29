@@ -27,14 +27,13 @@
   ``on_llm_request``、会话锁、历史与分段发送都照常生效；
 - 睡着时收到的私聊在门卫里补进目标会话历史并记未读，补历史时按 J0 问题 4
   拿目标会话锁（``core/session_lock.py`` 包了唯一一处非公开 import）；
-- ``wake_send`` 按 J0 问题 4 发送：先拿目标会话锁（不可重入，目标是当前
-  会话时直接拒绝），按目标会话的分段设置逐段 ``context.send_message``，
-  全部发出后再补写一条以「（主动发的）」开头的 assistant 历史；
-- 连发限制同时算 ``wake_send`` 与自我唤醒那一轮在原会话发出的回复；对方
+- 跨私聊交接由目标模型决定是否发送。只在明确批准后按目标配置发送，并把
+  实际发出的正文补入目标历史。模型和发布都受目标会话锁保护。
+- 连发限制同时算 ``whale_handoff_to_chat`` 与自我唤醒那一轮在原会话发出的回复；对方
   一直没回、已经连发 2 条时，到点的唤醒不发起，只记一条「对方没回，跳过」；
 - 内置的 ``send_message_to_user`` 在 ``on_llm_request`` 里从这一轮的工具集
   摘掉（私聊和群聊都摘），cron 的 ``_woke_main_agent`` 不走这个钩子，不受
-  影响；摘掉以后她发不了图片和文件，``wake_send`` 只发文字。
+  影响；摘掉以后她发不了图片和文件，``whale_handoff_to_chat`` 只发文字。
 
 群聊与 cron 事件一律放行，不记账。
 """
@@ -46,6 +45,7 @@ import json
 import sys
 import uuid
 from collections import deque
+from contextvars import Context as TaskContext
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, ToolSet, logger
@@ -55,6 +55,7 @@ from astrbot.api.platform import MessageMember, MessageType
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 
+from .core import handoff as handoffs
 from .core import prompts
 from .core import segmentation
 from .core import skip as skip_runtime
@@ -118,8 +119,9 @@ MEDIA_PLACEHOLDER = {
     "Music": "[音乐]",
 }
 NON_TEXT_PLACEHOLDER = "[非文字消息]"
-# wake_send 等目标会话锁的短超时；J0 只要求"短超时"，5 秒是保守取值
+# whale_handoff_to_chat 等目标会话锁的短超时；J0 只要求"短超时"，5 秒是保守取值
 SEND_LOCK_TIMEOUT = 5.0
+HANDOFF_REVIEW_TIMEOUT = 60.0
 # 主动发消息写进历史时的开头标记（PLAN 3.13.6）
 PROACTIVE_HISTORY_PREFIX = "（主动发的）"
 # 近况块里「挂着几个唤醒」的显示上限，块的长度因此有固定上界
@@ -171,6 +173,7 @@ class WhaleWakePlugin(Star):
         self._wake_rounds: dict[str, WakeRound] = {}
         self._wake_round_order: deque[str] = deque(maxlen=WAKE_ROUND_HISTORY)
         self._warned_llm_off: set[str] = set()
+        self._handoff_tasks: set[asyncio.Task] = set()
 
     async def terminate(self):
         """卸载/重载时收掉定时任务、摘掉管理页路由、强制放掉旧锁。"""
@@ -183,6 +186,11 @@ class WhaleWakePlugin(Star):
             start_task.cancel()
             await asyncio.gather(start_task, return_exceptions=True)
         await self.wake_runtime.stop()
+        tasks = tuple(self._handoff_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self.turn_lock.close()
 
     @filter.on_astrbot_loaded()
@@ -254,7 +262,7 @@ class WhaleWakePlugin(Star):
             if settings.get(key):
                 logger.warning(
                     LOG_PREFIX
-                    + f"AstrBot 的「{label}」开着：wake_skip 无法保证这轮什么都不发，"
+                    + f"AstrBot 的「{label}」开着：whale_skip_reply 无法保证这轮什么都不发，"
                     "建议在 AstrBot 配置里关掉。"
                 )
         platforms = self._astrbot_config().get("platform")
@@ -265,9 +273,9 @@ class WhaleWakePlugin(Star):
             logger.warning(
                 LOG_PREFIX
                 + "检测到 webchat 平台：AstrBot 会直接发送工具状态，"
-                "wake_skip 在那个平台上无法保证这轮完全静默；"
+                "whale_skip_reply 在那个平台上无法保证这轮完全静默；"
                 "合成唤醒事件也可能因为没有回填队列被丢掉；"
-                "wake_send 的送达情况由 webchat 适配器决定，插件无法确认。"
+                "whale_handoff_to_chat 的送达情况由 webchat 适配器决定，插件无法确认。"
             )
 
     def _check_wake_environment(self) -> None:
@@ -347,7 +355,7 @@ class WhaleWakePlugin(Star):
             return
         if own_wake:
             return
-        # 对方回了一条真实消息：记下称呼（wake_send 按称呼找人用），
+        # 对方回了一条真实消息：记下称呼（whale_handoff_to_chat 按称呼找人用），
         # 并把主动消息的连发计数清零（PLAN 3.13.6）。
         self._remember_peer(event)
         try:
@@ -483,8 +491,8 @@ class WhaleWakePlugin(Star):
     def _count_scheduled_wake_reply(self, event: AstrMessageEvent) -> None:
         """自我唤醒那一轮在原会话里真的发出了回复：连发计数 +1（3.13.6）。
 
-        只算 ``wake_later`` 到点的那一轮；睡醒回未读是对方发过消息后的
-        回应，门卫已经把计数清零，那一轮不计数。``wake_skip``、空回复等
+        只算 ``whale_schedule_wakeup`` 到点的那一轮；睡醒回未读是对方发过消息后的
+        回应，门卫已经把计数清零，那一轮不计数。``whale_skip_reply``、空回复等
         没有发出内容的情况不会走到 ``after_message_sent``，自然也不计数。
 
         发起这一轮时已经占了一个连发名额（``reserve_proactive``），这里把
@@ -612,7 +620,7 @@ class WhaleWakePlugin(Star):
     async def rewrite_skip_turn(
         self, event: AstrMessageEvent, run_context, llm_response: LLMResponse
     ):
-        """本轮调用过 wake_skip 时改写历史；同时决定这轮何时放全局锁。"""
+        """本轮调用过 whale_skip_reply 时改写历史；同时决定这轮何时放全局锁。"""
         skipped = bool(event.get_extra(skip_runtime.SKIP_FLAG))
         outcome = None
         try:
@@ -633,7 +641,7 @@ class WhaleWakePlugin(Star):
                 or getattr(llm_response, "role", "") == "err"
                 or not self._response_has_content(llm_response)
             ):
-                # 同一个响应里已经说出文字（wake_skip 前的文字会先发出去）时，
+                # 同一个响应里已经说出文字（whale_skip_reply 前的文字会先发出去）时，
                 # 这一轮确实发了消息，连发名额留给 after_message_sent 转成计数
                 if not (skipped and outcome == skip_runtime.OUTCOME_KEPT_TEXT):
                     self._release_scheduled_reservation(event)
@@ -649,8 +657,8 @@ class WhaleWakePlugin(Star):
         chain = getattr(llm_response, "result_chain", None)
         return bool(getattr(chain, "chain", None))
 
-    @filter.llm_tool(name="wake_skip")
-    async def wake_skip(self, event: AstrMessageEvent, reason: str = "") -> str:
+    @filter.llm_tool(name="whale_skip_reply")
+    async def whale_skip_reply(self, event: AstrMessageEvent, reason: str = "") -> str:
         """这轮什么都不发，先结束工具调用循环；下一条消息照常处理。
 
         调用时不要同时说话：同一个响应里已经说出的文字会先发出去。
@@ -667,13 +675,13 @@ class WhaleWakePlugin(Star):
         self._record(ACTION_SKIP, event, reason=reason)
         return "（已记录：这轮不回）"
 
-    @filter.llm_tool(name="wake_block")
-    async def wake_block(
+    @filter.llm_tool(name="whale_block_contact")
+    async def whale_block_contact(
         self, event: AstrMessageEvent, target: str = "", reason: str = ""
     ) -> str:
         """把某个人拉进黑名单，之后他发来的私聊消息和指令都不执行，也不唤醒你。
 
-        拉黑按机器人和 QQ 号记。只有你能解除，用 wake_unblock。
+        拉黑按机器人和 QQ 号记。只有你能解除，用 whale_unblock_contact。
 
         Args:
             target(string): QQ 号或当前会话里的人名；留空表示当前这个人
@@ -709,8 +717,8 @@ class WhaleWakePlugin(Star):
         logger.info(LOG_PREFIX + "拉黑了一个私聊对象")
         return "已拉黑。之后他发来的消息和指令都不会再处理。"
 
-    @filter.llm_tool(name="wake_unblock")
-    async def wake_unblock(self, event: AstrMessageEvent, target: str = "") -> str:
+    @filter.llm_tool(name="whale_unblock_contact")
+    async def whale_unblock_contact(self, event: AstrMessageEvent, target: str = "") -> str:
         """解除拉黑。在别的私聊里也可以，按 QQ 号或黑名单里的名字指定。
 
         只有你能调用；聊天里没有对应的解封指令。
@@ -743,96 +751,120 @@ class WhaleWakePlugin(Star):
         except Exception:  # noqa: BLE001 - 状态库出错时给模型一条可重试的回执
             logger.warning(LOG_PREFIX + "解除拉黑失败")
             return "黑名单暂时读不出来，等会儿再试。"
-        if not await self.unblock_peer(
+        if not await self._unblock_peer(
             platform_id, sender_id, umo=event.unified_msg_origin
         ):
             return "黑名单里没有这个人。"
         logger.info(LOG_PREFIX + "解除了一条拉黑")
         return "已解除拉黑。"
 
-    @filter.llm_tool(name="wake_send")
-    async def wake_send(
-        self, event: AstrMessageEvent, target: str = "", text: str = ""
+    @filter.llm_tool(name="whale_handoff_to_chat")
+    async def whale_handoff_to_chat(
+        self, event: AstrMessageEvent, target: str = "", intent: str = ""
     ) -> str:
-        """主动给另一个私聊对象发消息，只能发给私聊过的人（称呼或 QQ 号）；对方没回时最多连发 2 条。
+        """请另一个私聊自己判断要不要主动联系对方。回执只表示交接已排队。
 
         Args:
-            target(string): 对方的称呼或 QQ 号
-            text(string): 要发的内容
+            target(string): 同一机器人私聊过的对象，填对方称呼或 QQ 号
+            intent(string): 为什么此刻值得联系，以及可告知对方的事实。不附私聊原话、隐私或成稿
         """
-        if not self._is_private_user_event(event):
+        if not self._is_private_user_event(event) or event.get_extra(handoffs.EVENT_EXTRA):
             return OUT_OF_SCOPE
-        text = str(text or "").strip()
-        if not text:
-            return "要发的内容是空的。"
+        intent = str(intent or "").strip()
+        if not intent or len(intent) > handoffs.MAX_NOTE_CHARS:
+            return f"请填写 1 到 {handoffs.MAX_NOTE_CHARS} 字的可分享来意。"
         platform_id = event.get_platform_id()
-        sender_id, peer_name, error = await self._resolve_send_target(
-            platform_id, target
-        )
+        sender_id, peer_name, error = await self._resolve_send_target(platform_id, target)
         if error:
             return error
         target_umo = f"{platform_id}:FriendMessage:{sender_id}"
         if target_umo == event.unified_msg_origin:
-            return "不能发给当前会话；直接在这轮说话就行。"
-        try:
-            if self.store.is_blocked(platform_id, sender_id):
-                return "对方在黑名单里；先解除拉黑再发。"
-        except Exception:  # noqa: BLE001 - 查不了黑名单时宁可先不发
-            logger.warning(LOG_PREFIX + "读取黑名单失败，主动消息先不发")
-            return "黑名单暂时查不了，等会儿再试。"
-        # 计数要等消息真的发出后才写，已经发起、还没发出的唤醒先占着名额；
-        # 两条路径合起来才算「对方没回时最多连发 2 条」
-        if self.wake_runtime.proactive_streak(platform_id, target_umo) >= (
-            MAX_UNANSWERED_SENDS
-        ):
-            return (
-                f"对方还没回，已经连发 {MAX_UNANSWERED_SENDS} 条了；"
-                "等他回了再发。"
-            )
-        segments = self._planned_segments(
-            target_umo, text, event.get_platform_name()
+            return "这是当前私聊，可以直接在这轮开口。"
+        handoff = handoffs.Handoff(
+            platform_id, event.unified_msg_origin, target_umo, sender_id, peer_name, intent
         )
-        if segments == []:
-            return "目标会话的分段清理规则把内容删空了，没有发出去。"
-        self.wake_runtime.reserve_proactive(platform_id, target_umo)
-        confirmed = False
-        try:
-            async with hold_lock(
-                target_umo, getattr(self, "send_lock_timeout", SEND_LOCK_TIMEOUT)
-            ):
-                sent, complete = await self._send_segments(target_umo, segments)
-                if not sent:
-                    return "暂时发不出去，等会儿再试。"
-                written = False
-                try:
-                    written = await self._append_history_locked(
-                        target_umo,
-                        platform_id,
-                        "assistant",
-                        [{"type": "text", "text": PROACTIVE_HISTORY_PREFIX + sent}],
-                    )
-                except Exception:  # noqa: BLE001 - 消息已发出，历史补不上只记 warning
-                    logger.warning(LOG_PREFIX + "主动消息的历史补写失败")
-                # 预留转成计数；写库失败时预留留着（到期作废），不再连发
-                self.wake_runtime.confirm_proactive(platform_id, target_umo)
-                confirmed = True
-        except TimeoutError:
-            logger.warning(LOG_PREFIX + "等待目标会话锁超时，主动消息没有发出")
-            return "对方会话正忙，等会儿再发。"
-        finally:
-            if not confirmed:
-                self.wake_runtime.release_proactive(platform_id, target_umo)
-        name = peer_name or self._peer_name(platform_id, sender_id)
-        self._record(ACTION_SEND, event, target=sender_id, peer_name=name)
-        if not complete:
-            logger.warning(LOG_PREFIX + "主动消息只发出了一部分")
-            return f"只发给{name or sender_id}一部分，剩下的没发出去，别再重试。"
-        if not written:
-            logger.warning(LOG_PREFIX + "主动消息已发出，但没能补进目标会话历史")
-            return f"已发给{name or sender_id}，但历史没补上。"
-        return f"已发给{name or sender_id}。"
+        if not self._can_review_handoff(handoff):
+            return "目标私聊暂时不能接收交接。"
+        if self.wake_runtime.proactive_streak(platform_id, target_umo) >= MAX_UNANSWERED_SENDS:
+            return f"对方还没回复，主动联系已达 {MAX_UNANSWERED_SENDS} 次上限。"
+        self.wake_runtime.reserve_proactive(platform_id, target_umo, token=handoff)
+        task = asyncio.create_task(self._review_handoff(handoff), context=TaskContext())
+        self._handoff_tasks.add(task)
+        task.add_done_callback(self._handoff_tasks.discard)
+        task.add_done_callback(lambda _: self.wake_runtime.release_proactive(
+            platform_id, target_umo, token=handoff
+        ))
+        return "已交接给目标私聊排队，由目标会话决定是否开口。"
 
-    async def unblock_peer(
+    def _can_review_handoff(self, handoff: handoffs.Handoff) -> bool:
+        try:
+            config = self.context.get_config(umo=handoff.target_umo)
+            return (
+                handoffs.allowed_by_config(config, handoff.target_umo)
+                and not self.wake_runtime.is_sleeping(handoff.platform_id)
+                and not self.store.is_blocked(handoff.platform_id, handoff.sender_id)
+            )
+        except Exception:  # noqa: BLE001 - could not confirm delivery permissions
+            return False
+
+    async def _review_handoff(self, handoff: handoffs.Handoff) -> None:
+        platform_id, target_umo = handoff.platform_id, handoff.target_umo
+        try:
+            if not await self.turn_lock.enter_platform(platform_id):
+                return
+            async with hold_lock(target_umo, getattr(self, "send_lock_timeout", SEND_LOCK_TIMEOUT)):
+                if not self._can_review_handoff(handoff):
+                    return
+                manager = self.context.conversation_manager
+                cid = await manager.get_curr_conversation_id(target_umo)
+                if not cid or await manager.get_conversation(target_umo, cid) is None:
+                    return
+                deadline = asyncio.timeout(HANDOFF_REVIEW_TIMEOUT)
+                async with deadline:
+                    reply, platform_name = await handoffs.review(
+                        self.context, handoff, self._self_id_for(platform_id)
+                    )
+                if not reply or deadline.expired() or not self._can_review_handoff(handoff):
+                    return
+                if await manager.get_curr_conversation_id(target_umo) != cid:
+                    return
+                await self._publish_handoff(handoff, cid, reply, platform_name)
+        except TimeoutError:
+            logger.warning(LOG_PREFIX + "目标会话交接超时")
+        except Exception as exc:  # noqa: BLE001 - review errors stay local
+            logger.warning(LOG_PREFIX + f"目标会话交接处理失败（{type(exc).__name__}）")
+        finally:
+            self.turn_lock.release_current()
+
+    async def _publish_handoff(self, handoff, cid: str, reply: str, platform_name: str) -> None:
+        platform_id, target_umo = handoff.platform_id, handoff.target_umo
+        sent: list[str] = []
+
+        def record_segment(text: str) -> None:
+            if not sent:
+                self.wake_runtime.confirm_proactive(platform_id, target_umo, token=handoff)
+            sent.append(text)
+
+        try:
+            async with asyncio.timeout(HANDOFF_REVIEW_TIMEOUT):
+                await self._send_segments(
+                    target_umo, self._planned_segments(target_umo, reply, platform_name),
+                    on_sent=record_segment,
+                    may_send=lambda: self._can_review_handoff(handoff),
+                )
+        finally:
+            if sent:
+                await self._append_history_locked(
+                    target_umo, platform_id, "assistant",
+                    [{"type": "text", "text": PROACTIVE_HISTORY_PREFIX + "".join(sent)}],
+                    conversation_id=cid,
+                )
+                self.store.record_action(
+                    ACTION_SEND, platform_id=platform_id, umo=handoff.source_umo,
+                    peer_name=handoff.peer_name, target=handoff.sender_id,
+                )
+
+    async def _unblock_peer(
         self, platform_id: str, sender_id: str, *, umo: str = ""
     ) -> bool:
         """解除一条拉黑并记进行动记录；没有这个人时返回 False。
@@ -856,8 +888,8 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + "行动记录写入失败")
         return True
 
-    @filter.llm_tool(name="wake_log")
-    async def wake_log(
+    @filter.llm_tool(name="whale_list_actions")
+    async def whale_list_actions(
         self,
         event: AstrMessageEvent,
         start: str = "",
@@ -901,8 +933,8 @@ class WhaleWakePlugin(Star):
             return "这段时间没有行动记录。"
         return "\n".join(format_action(record) for record in records)
 
-    @filter.llm_tool(name="wake_sleep")
-    async def wake_sleep(self, event: AstrMessageEvent, until: str = "") -> str:
+    @filter.llm_tool(name="whale_start_sleep")
+    async def whale_start_sleep(self, event: AstrMessageEvent, until: str = "") -> str:
         """睡一会儿：睡着后收到的私聊只补进历史、记成未读，不叫醒你。
         可以给 until（如 2026-11-28 08:00）；不给就等叫醒。
         睡前可以写日记、更新 self.md。
@@ -927,8 +959,8 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + "写入睡眠状态失败")
             return "睡眠状态暂时写不进去，等会儿再试。"
 
-    @filter.llm_tool(name="wake_later")
-    async def wake_later(
+    @filter.llm_tool(name="whale_schedule_wakeup")
+    async def whale_schedule_wakeup(
         self,
         event: AstrMessageEvent,
         at: str = "",
@@ -937,7 +969,7 @@ class WhaleWakePlugin(Star):
         window_minutes: int = 0,
         times: int = 1,
     ) -> str:
-        """约一次唤醒，到点在原会话发起一轮，并告诉你 note；返回编号，用 wake_cancel 取消。
+        """约一次唤醒，到点在原会话发起一轮，并告诉你 note；返回编号，用 whale_cancel_wakeup 取消。
         也可以给 window_minutes 和 times，在接下来这段时间里随机醒几次。
 
         Args:
@@ -965,12 +997,12 @@ class WhaleWakePlugin(Star):
             return "唤醒暂时约不上，等会儿再试。"
         return reply
 
-    @filter.llm_tool(name="wake_cancel")
-    async def wake_cancel(self, event: AstrMessageEvent, id: int = 0) -> str:
+    @filter.llm_tool(name="whale_cancel_wakeup")
+    async def whale_cancel_wakeup(self, event: AstrMessageEvent, id: int = 0) -> str:
         """取消一个约好的唤醒。
 
         Args:
-            id(int): wake_later 返回的编号
+            id(int): schedule_wakeup 返回的编号
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -1075,6 +1107,8 @@ class WhaleWakePlugin(Star):
         platform_id: str,
         role: str,
         content: list[dict],
+        *,
+        conversation_id: str | None = None,
     ) -> bool:
         """往目标会话历史追加一条消息；调用方必须已经拿着目标会话锁。
 
@@ -1084,7 +1118,8 @@ class WhaleWakePlugin(Star):
         if manager is None:
             logger.warning(LOG_PREFIX + "拿不到会话管理器，没能补进历史")
             return False
-        conversation_id = await manager.get_curr_conversation_id(umo)
+        if conversation_id is None:
+            conversation_id = await manager.get_curr_conversation_id(umo)
         if not conversation_id:
             conversation_id = await manager.new_conversation(
                 umo, platform_id=platform_id
@@ -1104,7 +1139,7 @@ class WhaleWakePlugin(Star):
     async def _resolve_send_target(
         self, platform_id: str, raw: str
     ) -> tuple[str, str, str]:
-        """把 wake_send 的 target 解析成 (QQ 号, 称呼, 错误)。
+        """把 whale_handoff_to_chat 的 target 解析成 (QQ 号, 称呼, 错误)。
 
         只认这个机器人私聊过的人：QQ 号要有对应的会话历史；称呼从门卫
         记下的私聊对象里找，同名不止一个时要求改用 QQ 号。
@@ -1196,7 +1231,7 @@ class WhaleWakePlugin(Star):
         return segments
 
     async def _send_segments(
-        self, umo: str, segments: list[tuple[str, float]]
+        self, umo: str, segments: list[tuple[str, float]], *, on_sent=None, may_send=None
     ) -> tuple[str, bool]:
         """逐段发送；返回 (实际发出的文字, 是否全部发出)。
 
@@ -1208,6 +1243,8 @@ class WhaleWakePlugin(Star):
         for text, delay in segments:
             if delay > 0:
                 await asyncio.sleep(delay)
+            if may_send is not None and not may_send():
+                break
             try:
                 ok = await self.context.send_message(
                     umo, MessageChain([Plain(text=text)])
@@ -1216,9 +1253,11 @@ class WhaleWakePlugin(Star):
                 logger.warning(LOG_PREFIX + "主动消息发送失败")
                 ok = False
             if not ok:
-                return "".join(sent_parts), False
+                break
             sent_parts.append(text)
-        return "".join(sent_parts), True
+            if on_sent is not None:
+                on_sent(text)
+        return "".join(sent_parts), len(sent_parts) == len(segments)
 
     @staticmethod
     def _history_content(event: AstrMessageEvent) -> list[dict]:
@@ -1249,7 +1288,7 @@ class WhaleWakePlugin(Star):
         return [{"type": "text", "text": NON_TEXT_PLACEHOLDER}]
 
     def _remember_peer(self, event: AstrMessageEvent) -> None:
-        """记下这个私聊对象的称呼，wake_send 才能按称呼找人。"""
+        """记下这个私聊对象的称呼，whale_handoff_to_chat 才能按称呼找人。"""
         try:
             self.store.remember_peer(
                 event.get_platform_id(),

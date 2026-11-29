@@ -229,7 +229,7 @@ def test_blocked_while_waiting_stops_turn_and_releases_lock(tmp_path):
         assert waiter.done() is False
 
         # 门卫已经查过，排队窗口里被拉黑
-        await plugin.wake_block(FakeEvent(sender_id="999"), "2", "排队期间拉黑")
+        await plugin.whale_block_contact(FakeEvent(sender_id="999"), "2", "排队期间拉黑")
         assert queued.is_stopped() is False  # 还没轮到它
 
         plugin.turn_lock.release_current()  # 前一轮结束，放锁

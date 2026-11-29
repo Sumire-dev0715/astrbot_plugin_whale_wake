@@ -78,7 +78,7 @@ MAX_PENDING_GLOBAL = 10
 MAX_REPEAT_TIMES = 5
 MAX_WINDOW_SECONDS = 24 * 3600
 # 对方一直没回时，对同一个人最多连发几条主动消息（PLAN 3.13.6）：
-# wake_send 与自我唤醒那一轮在原会话里发出的回复合计计数。
+# whale_handoff_to_chat 与自我唤醒那一轮在原会话里发出的回复合计计数。
 MAX_UNANSWERED_SENDS = 2
 # 已经发起、还没确认发出的主动消息按这个时长占住连发名额；管道把合成
 # 事件静默丢掉时预留自动作废，不会永久挡住后面的唤醒。
@@ -148,9 +148,9 @@ class WakeRuntime:
         self._unread_retry_at = 0.0
         # 已经投出去、还没进 agent 的未读：同一个会话别重复发起
         self._inflight_unread: dict[tuple[str, str], float] = {}
-        # 已经发起、还没确认发出的主动消息（含 wake_send 与到点的自我唤醒），
+        # 已经发起、还没确认发出的主动消息（含 whale_handoff_to_chat 与到点的自我唤醒），
         # 按会话记占位时间；连发上限要把这段窗口算进去
-        self._proactive_reserved: dict[tuple[str, str], list[float]] = {}
+        self._proactive_reserved: dict[tuple[str, str], list[tuple[object | None, float]]] = {}
 
     # ------------------------------------------------------------ 状态
 
@@ -865,23 +865,26 @@ class WakeRuntime:
             platform_id, umo
         )
 
-    def reserve_proactive(self, platform_id: str, umo: str) -> None:
+    def reserve_proactive(self, platform_id: str, umo: str, *, token: object | None = None) -> None:
         """发起一条主动消息前占住一个名额，确认发出时再转成计数。"""
         key = (str(platform_id or ""), str(umo or ""))
         self._prune_reserved()
-        self._proactive_reserved.setdefault(key, []).append(self.clock())
+        self._proactive_reserved.setdefault(key, []).append((token, self.clock()))
 
-    def release_proactive(self, platform_id: str, umo: str) -> None:
+    def release_proactive(self, platform_id: str, umo: str, *, token: object | None = None) -> None:
         """撤掉一个预留：这条没发出去，或者已经转成状态库里的计数。"""
         key = (str(platform_id or ""), str(umo or ""))
         stamps = self._proactive_reserved.get(key)
         if not stamps:
             return
-        stamps.pop()
+        for index in range(len(stamps) - 1, -1, -1):
+            if stamps[index][0] is token:
+                stamps.pop(index)
+                break
         if not stamps:
             self._proactive_reserved.pop(key, None)
 
-    def confirm_proactive(self, platform_id: str, umo: str) -> None:
+    def confirm_proactive(self, platform_id: str, umo: str, *, token: object | None = None) -> None:
         """预留转成计数：先写库 +1，成功后再撤预留。
 
         写库失败时把预留留着（到期自动作废）：宁可少发一条，也不在计数
@@ -892,7 +895,7 @@ class WakeRuntime:
         except Exception:  # noqa: BLE001 - 已发出的消息不受影响
             logger.warning(LOG_PREFIX + "写入连发计数失败")
             return
-        self.release_proactive(platform_id, umo)
+        self.release_proactive(platform_id, umo, token=token)
 
     def _reserved_count(self, platform_id: str, umo: str) -> int:
         self._prune_reserved()
@@ -904,8 +907,8 @@ class WakeRuntime:
         now = self.clock()
         for key in list(self._proactive_reserved):
             stamps = [
-                ts
-                for ts in self._proactive_reserved[key]
+                (token, ts)
+                for token, ts in self._proactive_reserved[key]
                 if now - ts <= PROACTIVE_RESERVE_SECONDS
             ]
             if stamps:

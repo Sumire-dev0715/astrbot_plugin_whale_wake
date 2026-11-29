@@ -115,7 +115,7 @@ def test_overview_reports_sleep_pending_and_blocks(tmp_path):
     assert data["actionLabels"]["send"] == "主动发消息"
 
 
-def test_unblock_is_the_escape_hatch(tmp_path):
+def test_unblock_is_the_escape_hatch(tmp_path, monkeypatch):
     """管理页解封后，门卫不再拦这个人的消息。"""
     plugin, dashboard = setup(tmp_path)
     plugin.store.add_block("Bot-A", "123", "小林", "骚扰")
@@ -124,6 +124,10 @@ def test_unblock_is_the_escape_hatch(tmp_path):
     run(plugin.gate_blocked(blocked))
     assert blocked.is_stopped() is True
 
+    async def unexpected_tool(*args, **kwargs):
+        raise AssertionError("管理页解封不经过 LLM 工具")
+
+    monkeypatch.setattr(plugin, "whale_unblock_contact", unexpected_tool)
     REQUEST.body = {"platformId": "Bot-A", "senderId": "123"}
     result = call(dashboard, "unblock")
 

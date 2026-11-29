@@ -128,7 +128,7 @@ async def main():
     event.plugins_name = None
     request = Request()
     request.func_tool = ToolSet(
-        tools=[_tool("send_message_to_user"), _tool("wake_skip")]
+        tools=[_tool("send_message_to_user"), _tool("whale_skip_reply")]
     )
     await call_event_hook(event, EventType.OnLLMRequestEvent, request)
     tool_names = [tool.name for tool in request.func_tool.tools]
@@ -220,7 +220,7 @@ def test_synthetic_wake_round_reaches_on_llm_request():
     assert payload["forged_own"] is False
     assert payload["guidance"] is True
     # 真实的 ToolSet 上摘掉内置工具，别的工具还在
-    assert payload["tools"] == ["wake_skip"]
+    assert payload["tools"] == ["whale_skip_reply"]
     # 前提锁在镜像源码上：内置工具在 build_main_agent 里加，钩子在 build 之后
     assert payload["strip_order"] == {
         "build_adds_send_tool": True,

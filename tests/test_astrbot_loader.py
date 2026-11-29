@@ -75,7 +75,7 @@ TOOL_CALL = [
     {
         "id": "call-1",
         "function": {
-            "name": "wake_skip",
+            "name": "whale_skip_reply",
             "arguments": json.dumps({"reason": REASON}, ensure_ascii=False),
         },
     }
@@ -191,6 +191,10 @@ print(
     + json.dumps(
         {
             "tools": sorted(tool.name for tool in llm_tools.func_list),
+            "handoff_parameters": next(
+                tool.parameters for tool in llm_tools.func_list
+                if tool.name == "whale_handoff_to_chat"
+            ),
             "loaded": bool(captured),
             "hooks": sorted(handler.handler_name for handler in ours),
             "gate": {
@@ -222,14 +226,14 @@ print(
 """
 
 EXPECTED = [
-    "wake_block",
-    "wake_cancel",
-    "wake_later",
-    "wake_log",
-    "wake_send",
-    "wake_skip",
-    "wake_sleep",
-    "wake_unblock",
+    "whale_block_contact",
+    "whale_cancel_wakeup",
+    "whale_handoff_to_chat",
+    "whale_list_actions",
+    "whale_schedule_wakeup",
+    "whale_skip_reply",
+    "whale_start_sleep",
+    "whale_unblock_contact",
 ]
 EXPECTED_HOOKS = [
     "admin_wake",
@@ -240,14 +244,14 @@ EXPECTED_HOOKS = [
     "remember_turn_start",
     "rewrite_skip_turn",
     "start_wake_runtime",
-    "wake_block",
-    "wake_cancel",
-    "wake_later",
-    "wake_log",
-    "wake_send",
-    "wake_skip",
-    "wake_sleep",
-    "wake_unblock",
+    "whale_block_contact",
+    "whale_cancel_wakeup",
+    "whale_handoff_to_chat",
+    "whale_list_actions",
+    "whale_schedule_wakeup",
+    "whale_skip_reply",
+    "whale_start_sleep",
+    "whale_unblock_contact",
 ]
 
 
@@ -298,6 +302,10 @@ def test_astrbot_loads_plugin_and_registers_eight_tools():
     assert lines, completed.stdout + completed.stderr
     payload = json.loads(lines[-1][len("LOAD_JSON ") :])
     assert payload["tools"] == EXPECTED
+    properties = payload["handoff_parameters"]["properties"]
+    assert {name: spec["type"] for name, spec in properties.items()} == {
+        "target": "string", "intent": "string",
+    }
     assert payload["loaded"] is True
     assert payload["hooks"] == EXPECTED_HOOKS
     # 门卫必须排在 AstrBot 内置的空 mention 处理器前面

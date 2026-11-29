@@ -31,12 +31,12 @@ def _names(request: FakeRequest) -> list[str]:
 def test_private_request_loses_only_the_builtin_send_tool(tmp_path):
     plugin = make_plugin(tmp_path)
     request = _request(
-        "send_message_to_user", "wake_skip", "memory_read"
+        "send_message_to_user", "whale_skip_reply", "memory_read"
     )
 
     run(plugin.inject_private_guidance(FakeEvent(), request))
 
-    assert _names(request) == ["wake_skip", "memory_read"]
+    assert _names(request) == ["whale_skip_reply", "memory_read"]
     assert "send_message_to_user" not in _names(request)
     assert prompts.guidance() in request.system_prompt
 
@@ -67,7 +67,7 @@ def test_copy_keeps_other_requests_toolset_intact(tmp_path):
     """共用同一个 ToolSet 的两个请求：只改当前这一轮，别的请求仍看得到工具。"""
     plugin = make_plugin(tmp_path)
     shared = ToolSet(
-        tools=[_tool("send_message_to_user"), _tool("wake_send")]
+        tools=[_tool("send_message_to_user"), _tool("whale_handoff_to_chat")]
     )
     first = FakeRequest("你是小林", shared)
     second = FakeRequest("你是小林", shared)
@@ -75,22 +75,22 @@ def test_copy_keeps_other_requests_toolset_intact(tmp_path):
     run(plugin.inject_private_guidance(FakeEvent(), first))
 
     assert first.func_tool is not shared
-    assert _names(first) == ["wake_send"]
+    assert _names(first) == ["whale_handoff_to_chat"]
     # 原 ToolSet 和另一个请求都没被改到
     assert shared.get_tool("send_message_to_user") is not None
-    assert _names(second) == ["send_message_to_user", "wake_send"]
+    assert _names(second) == ["send_message_to_user", "whale_handoff_to_chat"]
 
     run(plugin.inject_private_guidance(FakeEvent(), second))
-    assert _names(second) == ["wake_send"]
+    assert _names(second) == ["whale_handoff_to_chat"]
     assert shared.get_tool("send_message_to_user") is not None
 
 
 def test_request_without_the_tool_keeps_its_toolset(tmp_path):
     plugin = make_plugin(tmp_path)
-    tool_set = ToolSet(tools=[_tool("wake_skip")])
+    tool_set = ToolSet(tools=[_tool("whale_skip_reply")])
     request = FakeRequest("你是小林", tool_set)
 
     run(plugin.inject_private_guidance(FakeEvent(), request))
 
     assert request.func_tool is tool_set
-    assert _names(request) == ["wake_skip"]
+    assert _names(request) == ["whale_skip_reply"]

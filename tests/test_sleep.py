@@ -19,18 +19,18 @@ from support import (
 
 
 def _sleep(plugin, until=""):
-    return run(plugin.wake_sleep(FakeEvent(sender_id="999", name="她自己"), until))
+    return run(plugin.whale_start_sleep(FakeEvent(sender_id="999", name="她自己"), until))
 
 
 def _at(ts: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 
 
-def test_wake_sleep_sets_state_and_records(tmp_path):
+def test_whale_start_sleep_sets_state_and_records(tmp_path):
     plugin = make_plugin(tmp_path)
     event = FakeEvent(sender_id="123", name="小林")
 
-    result = run(plugin.wake_sleep(event, ""))
+    result = run(plugin.whale_start_sleep(event, ""))
 
     assert "睡下" in result
     assert plugin.wake_runtime.is_sleeping() is True
@@ -40,7 +40,7 @@ def test_wake_sleep_sets_state_and_records(tmp_path):
     assert records[0].umo == event.unified_msg_origin
     assert records[0].peer_name == "小林"
     # 工具说明里要提醒睡前写日记、更新 self.md（PLAN 3.13.6）
-    doc = PluginClass.wake_sleep.__doc__ or ""
+    doc = PluginClass.whale_start_sleep.__doc__ or ""
     assert "日记" in doc
     assert "self.md" in doc
 
@@ -49,7 +49,7 @@ def test_sleep_until_must_be_in_the_future(tmp_path):
     plugin = make_plugin(tmp_path)
     plugin.wake_runtime.clock = FakeClock(1_000_000)
 
-    result = run(plugin.wake_sleep(FakeEvent(), _at(999_000)))
+    result = run(plugin.whale_start_sleep(FakeEvent(), _at(999_000)))
 
     assert "已经过了" in result
     assert plugin.wake_runtime.is_sleeping() is False
@@ -245,7 +245,7 @@ def test_sleeping_passes_group_and_cron(tmp_path):
 def test_blocked_person_is_still_dropped_while_sleeping(tmp_path):
     plugin = make_plugin(tmp_path)
     _sleep(plugin)
-    run(plugin.wake_block(FakeEvent(sender_id="999"), "123", "骚扰"))
+    run(plugin.whale_block_contact(FakeEvent(sender_id="999"), "123", "骚扰"))
 
     blocked = FakeEvent(sender_id="123", message_str="在吗")
     run(plugin.gate_blocked(blocked))

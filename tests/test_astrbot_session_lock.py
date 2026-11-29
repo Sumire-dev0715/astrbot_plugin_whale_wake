@@ -1,8 +1,6 @@
-"""用 AstrBot 4.29.4 的真实 session_lock_manager 跑 hold_lock 与 wake_send。
+"""在离线 AstrBot 4.29.4 镜像中跑真实目标锁、请求钩子和 Agent 运行器。
 
-仓库里的桩测试把 ``session_lock_manager.acquire_lock`` 换成了替身；这里在
-``--network none`` 的临时容器里用镜像自己的实现，防止把 async context
-manager 当成 ``asyncio.Lock`` 这类错误在替身里蒙混过去。
+模型、消息发送和会话数据使用本地替身。容器无网络，插件挂载为只读。
 """
 
 from __future__ import annotations
@@ -22,48 +20,144 @@ import asyncio
 import json
 import sys
 import types
-from pathlib import Path
+
+from astrbot.api.event import MessageChain, filter
+from astrbot.api.message_components import Plain
+from astrbot.api.star import Context
+from astrbot.core.platform.astr_message_event import AstrMessageEvent
+from astrbot.core.platform.platform_metadata import PlatformMetadata
+from astrbot.core.provider.entities import LLMResponse
+from astrbot.core.provider.register import llm_tools
+from astrbot.core.star.session_llm_manager import SessionServiceManager
+from astrbot.core.star.session_plugin_manager import SessionPluginManager
+from astrbot.core.star.star import StarMetadata, star_map
 
 package = types.ModuleType("astrbot_plugin_whale_wake")
 package.__path__ = ["/plugin"]
 sys.modules["astrbot_plugin_whale_wake"] = package
 
-from astrbot_plugin_whale_wake.core.session_lock import hold_lock  # noqa: E402
-from astrbot_plugin_whale_wake.main import WhaleWakePlugin  # noqa: E402
+from astrbot_plugin_whale_wake.core import handoff, prompts
+from astrbot_plugin_whale_wake.core.session_lock import hold_lock
+from astrbot_plugin_whale_wake.main import WhaleWakePlugin
+
+TARGET = "aiocqhttp:FriendMessage:200"
+SOURCE = "aiocqhttp:FriendMessage:123"
+INTENT = "有一件可分享的事"
+REPLY = "你好。再见！"
+TARGET_HISTORY = "目标私聊的既有历史"
+SOURCE_HISTORY = "来源私聊的保密历史"
+MEMORY = "目标私聊的合成召回"
+seen_hooks = []
+mark_memory_ready = True
+
+
+@filter.on_llm_request()
+async def synthetic_memory(event, request):
+    seen_hooks.append([event.unified_msg_origin, request.prompt, request.func_tool is None])
+    request.extra_user_content_parts.append({"type": "text", "text": MEMORY})
+    # Even a tool enabled by a real request hook must be stripped before reset.
+    request.func_tool = llm_tools.get_full_tool_set()
+    await event.send(MessageChain(chain=[Plain(text="模拟钩子输出")]))
+    if mark_memory_ready:
+        event.set_extra(handoff.MEMORY_READY, True)
+
+
+class FakeAdapter:
+    meta = lambda self: PlatformMetadata(
+        name="aiocqhttp", description="offline probe", id="aiocqhttp",
+        support_proactive_message=False,
+    )
+
+    def __init__(self):
+        self.outputs = []
+
+    def create_event(self, message):
+        event = AstrMessageEvent(message.message_str, message, self.meta(), message.session_id)
+
+        async def send(chain):
+            self.outputs.append(chain)
+
+        event.send = send
+        return event
+
+
+class OfflineProvider:
+    def __init__(self):
+        self.provider_config = {"id": "offline", "max_context_tokens": 32000}
+        self.calls = []
+        self.decision = "send"
+
+    async def text_chat(self, *, contexts, func_tool, session_id, **kwargs):
+        self.calls.append({
+            "session_id": session_id,
+            "without_tools": func_tool is None or not func_tool.tools,
+            "contexts": [part.model_dump() for part in contexts],
+        })
+        raw = json.dumps({"decision": self.decision, "message": REPLY}, ensure_ascii=False)
+        return LLMResponse(role="assistant", completion_text=raw, result_chain=MessageChain(chain=[Plain(text=raw)]))
 
 
 class FakeConversation:
-    def __init__(self, history):
+    persona_id = "target-persona"
+    token_usage = 0
+
+    def __init__(self, cid, history):
+        self.cid = cid
         self.history = json.dumps(history, ensure_ascii=False)
 
 
 class FakeConversationManager:
     def __init__(self):
-        self.cid = "conv-1"
-        self.history = []
+        self.history = {
+            TARGET: [{"role": "user", "content": TARGET_HISTORY}],
+            SOURCE: [{"role": "user", "content": SOURCE_HISTORY}],
+        }
 
     async def get_conversations(self, unified_msg_origin=None, platform_id=None):
-        return [object()]
+        return [object()] if unified_msg_origin in self.history else []
 
     async def get_curr_conversation_id(self, umo):
-        return self.cid
-
-    async def new_conversation(self, umo, platform_id=None, **kwargs):
-        return self.cid
+        return umo if umo in self.history else None
 
     async def get_conversation(self, umo, cid):
-        return FakeConversation(self.history)
+        assert umo == cid
+        return FakeConversation(cid, self.history[umo])
 
     async def update_conversation(self, umo, conversation_id=None, history=None, **kwargs):
-        self.history = list(history or [])
+        self.history[umo] = list(history or [])
 
 
-class FakeContext:
+class FakeContext(Context):
     def __init__(self):
         self.conversation_manager = FakeConversationManager()
         self.platform_manager = None
         self.sent = []
         self.routes = []
+        self.adapter = FakeAdapter()
+        self.provider = OfflineProvider()
+        self.persona_manager = self
+        self.kb_manager = None
+        self.subagent_orchestrator = None
+        self.memory = StarMetadata(name=handoff.MEMORY_PLUGIN, activated=True)
+        star_map[__name__] = self.memory
+
+    def get_platform_inst(self, platform_id):
+        assert platform_id == "aiocqhttp"
+        return self.adapter
+
+    def get_all_stars(self):
+        return [self.memory]
+
+    def get_llm_tool_manager(self):
+        return llm_tools
+
+    async def get_using_provider_async(self, *, umo):
+        assert umo == TARGET
+        return self.provider
+
+    async def resolve_selected_persona(self, *, umo, **kwargs):
+        assert umo == TARGET
+        return "target-persona", {"prompt": "目标私聊的人设"}, None, False
 
     def get_config(self, umo=None):
         return {
@@ -85,6 +179,9 @@ class FakeEvent:
     unified_msg_origin = "aiocqhttp:FriendMessage:123"
     message_obj = types.SimpleNamespace(message_id="1")
     role = "member"
+
+    def get_extra(self, key=None, default=None):
+        return default
 
     def is_private_chat(self):
         return True
@@ -130,16 +227,49 @@ async def probe_lock_timeout():
 
 
 async def main():
+    global mark_memory_ready
     context = FakeContext()
     plugin = WhaleWakePlugin(context, {})
-    reply = await plugin.wake_send(FakeEvent(), "200", "你好。再见！")
+
+    async def llm_enabled(event):
+        assert event.unified_msg_origin == TARGET
+        return True
+
+    async def plugin_enabled(umo, name):
+        assert (umo, name) == (TARGET, handoff.MEMORY_PLUGIN)
+        return True
+
+    SessionServiceManager.should_process_llm_request = staticmethod(llm_enabled)
+    SessionPluginManager.is_plugin_enabled_for_session = staticmethod(plugin_enabled)
+
+    async def submit():
+        receipt = await plugin.whale_handoff_to_chat(FakeEvent(), "200", INTENT)
+        await asyncio.wait_for(asyncio.gather(*tuple(plugin._handoff_tasks)), 5)
+        return receipt
+
+    reply = await submit()
+    context.provider.decision = "skip"
+    assert "已交接" in await submit()
+    mark_memory_ready = False
+    assert "已交接" in await submit()
+    history = context.conversation_manager.history
+    for call in context.provider.calls:
+        assert any(
+            prompts.review_guidance() in message["content"]
+            for message in call["contexts"] if message["role"] == "system"
+        )
     print(
         "WAKE_JSON "
         + json.dumps(
             {
                 "reply": reply,
                 "sent": context.sent,
-                "history": context.conversation_manager.history,
+                "history": history[TARGET],
+                "source_history": history[SOURCE],
+                "provider_calls": context.provider.calls,
+                "hooks": seen_hooks,
+                "adapter_outputs": len(context.adapter.outputs),
+                "streak": plugin.wake_runtime.proactive_streak("aiocqhttp", TARGET),
                 "routes": context.routes,
                 "timeout": await probe_lock_timeout(),
             },
@@ -170,12 +300,14 @@ def _docker_ready() -> bool:
 @pytest.mark.skipif(
     not _docker_ready(), reason="需要 docker 与 astrbot:4.29.4-dev 镜像"
 )
-def test_wake_send_with_real_session_lock():
+def test_whale_handoff_to_chat_with_real_session_lock():
     completed = subprocess.run(
         [
             "docker",
             "run",
             "--rm",
+            "--pull",
+            "never",
             "--network",
             "none",
             "-v",
@@ -199,11 +331,26 @@ def test_wake_send_with_real_session_lock():
     assert lines, completed.stdout + completed.stderr
     payload = json.loads(lines[-1][len("WAKE_JSON ") :])
 
-    assert payload["reply"] == "已发给200。"
-    assert payload["sent"] == [["aiocqhttp:FriendMessage:200", "你好。再见！"]]
-    assert payload["history"][-1]["role"] == "assistant"
-    assert payload["history"][-1]["content"] == [
-        {"type": "text", "text": "（主动发的）你好。再见！"}
+    assert "已交接" in payload["reply"], payload
+    target = "aiocqhttp:FriendMessage:200"
+    assert payload["sent"] == [[target, "你好。再见！"]], completed.stdout + completed.stderr
+    assert payload["history"] == [
+        {"role": "user", "content": "目标私聊的既有历史"},
+        {"role": "assistant", "content": [{"type": "text", "text": "（主动发的）你好。再见！"}]},
     ]
+    assert payload["source_history"] == [{"role": "user", "content": "来源私聊的保密历史"}]
+    assert payload["hooks"] == [[target, "有一件可分享的事", True]] * 3
+    assert payload["adapter_outputs"] == 0
+    assert payload["streak"] == 1
+    assert len(payload["provider_calls"]) == 2
+    for call in payload["provider_calls"]:
+        assert call["session_id"] == target
+        assert call["without_tools"] is True
+        rendered = json.dumps(call["contexts"], ensure_ascii=False)
+        assert "目标私聊的既有历史" in rendered
+        assert "目标私聊的人设" in rendered
+        assert "目标私聊的合成召回" in rendered
+        assert "handoff_intent" in rendered
+        assert "来源私聊的保密历史" not in rendered
     assert len(payload["routes"]) == 4
     assert payload["timeout"] == "timeout"

@@ -30,7 +30,7 @@ async def hold_lock(unified_msg_origin: str, timeout: float):
     ``__aexit__`` 手动控制，才能只给"等锁"加超时。
 
     ``asyncio.Lock`` 不可重入：调用方必须保证目标会话不是当前会话
-    （``wake_send`` 会先拒绝这种情况）。
+    （``whale_handoff_to_chat`` 会先拒绝这种情况）。
     """
     manager = session_lock_manager.acquire_lock(unified_msg_origin)
     await asyncio.wait_for(manager.__aenter__(), timeout)

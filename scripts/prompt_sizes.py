@@ -8,7 +8,9 @@
 - 近况块的最坏情况：5 条行动都取最长动作名，称呼/目标各取截断上限，
   状态取「睡着，挂着 99+ 个唤醒」。实际块不会比它更长。
 
-``total`` = 说明 + 全部工具声明 + 近况块，上限 1200 字；超出时脚本返回 1。
+``total`` = 说明 + 全部工具声明 + 近况块，上限 1200 字。
+交接评估使用独立请求，其固定说明 ``review_guidance`` 单独计量，上限 400 字。
+任一预算超出时脚本返回 1。
 
 用法：
     python scripts/prompt_sizes.py --json
@@ -30,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts import astrbot_stub  # noqa: E402
 
 LIMIT = 1200
+REVIEW_LIMIT = 400
 
 _ARGS_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*:\s*(.*)$")
 _TYPE_MAP = {"string": "string", "int": "integer", "bool": "boolean", "float": "number"}
@@ -119,19 +122,23 @@ def collect_sizes(*, plugin_cls=None) -> dict:
         _module, plugin_cls = astrbot_stub.load_plugin(REPO_ROOT)
     prompts = astrbot_stub.import_core("prompts")
 
-    guidance = prompts.guidance()
-    recent = worst_case_recent()
+    guidance = len(prompts.guidance())
+    review_guidance = len(prompts.review_guidance())
+    recent = len(worst_case_recent())
     tools = _tool_docs(plugin_cls)
     tool_total = sum(sum(item.values()) for item in tools.values())
-    total = len(guidance) + tool_total + len(recent)
+    total = guidance + tool_total + recent
     return {
-        "guidance": len(guidance),
-        "recent": len(recent),
+        "guidance": guidance,
+        "recent": recent,
         "tools": tools,
         "tool_total": tool_total,
         "total": total,
         "within_limit": total <= LIMIT,
         "limit": LIMIT,
+        "review_guidance": review_guidance,
+        "review_within_limit": review_guidance <= REVIEW_LIMIT,
+        "review_limit": REVIEW_LIMIT,
     }
 
 
@@ -143,7 +150,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(
             json.dumps(
-                {"total": sizes["total"], "within_limit": sizes["within_limit"]},
+                {key: sizes[key] for key in (
+                    "total", "within_limit", "review_guidance", "review_limit", "review_within_limit"
+                )},
                 ensure_ascii=False,
             )
         )
@@ -160,7 +169,11 @@ def main(argv: list[str] | None = None) -> int:
             f"总计：{sizes['total']} 字（上限 {sizes['limit']}，"
             f"{'通过' if sizes['within_limit'] else '超出'}）"
         )
-    return 0 if sizes["within_limit"] else 1
+        print(
+            f"交接评估说明：{sizes['review_guidance']} 字（上限 {sizes['review_limit']}，"
+            f"{'通过' if sizes['review_within_limit'] else '超出'}）"
+        )
+    return 0 if sizes["within_limit"] and sizes["review_within_limit"] else 1
 
 
 if __name__ == "__main__":

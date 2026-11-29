@@ -19,11 +19,11 @@ from support import (
 )
 
 
-def test_wake_skip_sets_stop_flag_and_records_action(tmp_path):
+def test_whale_skip_reply_sets_stop_flag_and_records_action(tmp_path):
     plugin = make_plugin(tmp_path)
     event = FakeEvent(sender_id="123", name="小林")
 
-    result = run(plugin.wake_skip(event, "今天不想说话"))
+    result = run(plugin.whale_skip_reply(event, "今天不想说话"))
 
     assert "已记录" in result
     assert event.get_extra("agent_stop_requested") is True
@@ -71,7 +71,7 @@ def test_skip_keeps_text_that_was_already_sent(tmp_path):
     assert skip.SKIP_MARKER not in texts
     assert "Stop output." not in texts
     assert "Output stopped." not in texts
-    # tool_calls 脚手架（带 wake_skip 的 reason）也不能留在历史里
+    # tool_calls 脚手架（带 whale_skip_reply 的 reason）也不能留在历史里
     assert all(not getattr(m, "tool_calls", None) for m in run_context.messages)
     assert all(
         SKIP_REASON_TEXT not in str(getattr(m, "tool_calls", None))
@@ -88,13 +88,13 @@ def test_two_skips_then_third_round_replies(tmp_path):
         run_context, begin = new_run_context(with_tool_scaffold=skip_it)
         event.set_extra(skip.SKIP_BEGIN, begin)
         if skip_it:
-            run(plugin.wake_skip(event, f"第 {index} 次不回"))
+            run(plugin.whale_skip_reply(event, f"第 {index} 次不回"))
             run(plugin.rewrite_skip_turn(event, run_context, None))
         else:
             run_context.messages.append(
                 StubMessage("assistant", [StubPart("这次我在呢")])
             )
-            # 没调 wake_skip 时这个钩子什么都不改
+            # 没调 whale_skip_reply 时这个钩子什么都不改
             run(plugin.rewrite_skip_turn(event, run_context, None))
         histories.append(run_context)
 
@@ -114,7 +114,7 @@ def test_skip_reason_only_goes_to_action_log(tmp_path):
     run_context, begin = new_run_context()
     event.set_extra(skip.SKIP_BEGIN, begin)
 
-    run(plugin.wake_skip(event, reason))
+    run(plugin.whale_skip_reply(event, reason))
     run(plugin.rewrite_skip_turn(event, run_context, None))
 
     history_text = "".join(message_text(m) for m in run_context.messages)
@@ -127,7 +127,7 @@ def test_skip_in_group_is_refused(tmp_path):
     plugin = make_plugin(tmp_path)
     event = FakeEvent(private=False)
 
-    result = run(plugin.wake_skip(event, "不想说"))
+    result = run(plugin.whale_skip_reply(event, "不想说"))
 
     assert "私聊" in result
     assert event.get_extra(skip.SKIP_FLAG) is None
@@ -246,7 +246,7 @@ def test_load_warns_when_astrbot_switches_are_on(tmp_path, caplog):
 
 
 def test_load_warns_about_webchat_platform(tmp_path, caplog):
-    """webchat 会直接发工具状态，wake_skip 在那个平台保证不了完全静默。"""
+    """webchat 会直接发工具状态，whale_skip_reply 在那个平台保证不了完全静默。"""
     plugin = make_plugin(tmp_path)
     plugin.context = FakeContext({"platform": [{"type": "webchat"}]})
     caplog.set_level(logging.WARNING)

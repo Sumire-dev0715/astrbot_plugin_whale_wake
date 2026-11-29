@@ -16,14 +16,14 @@ ROOT = Path(__file__).resolve().parent.parent
 def test_collect_sizes_has_required_fields():
     sizes = prompt_sizes.collect_sizes()
     assert set(sizes["tools"]) == {
-        "wake_skip",
-        "wake_block",
-        "wake_unblock",
-        "wake_send",
-        "wake_log",
-        "wake_sleep",
-        "wake_later",
-        "wake_cancel",
+        "whale_skip_reply",
+        "whale_block_contact",
+        "whale_unblock_contact",
+        "whale_handoff_to_chat",
+        "whale_list_actions",
+        "whale_start_sleep",
+        "whale_schedule_wakeup",
+        "whale_cancel_wakeup",
     }
     assert sizes["guidance"] == len(prompts.guidance()) > 0
     assert sizes["recent"] == len(prompt_sizes.worst_case_recent()) > 0
@@ -36,6 +36,9 @@ def test_collect_sizes_has_required_fields():
     assert sizes["within_limit"] is True
     assert sizes["total"] <= 1200
     assert sizes["limit"] == 1200
+    assert sizes["review_guidance"] == len(prompts.review_guidance()) > 0
+    assert sizes["review_guidance"] <= sizes["review_limit"] == 400
+    assert sizes["review_within_limit"] is True
 
 
 def test_recent_block_worst_case_is_really_the_upper_bound():
@@ -43,15 +46,14 @@ def test_recent_block_worst_case_is_really_the_upper_bound():
     worst = prompt_sizes.worst_case_recent()
     assert worst.startswith(prompts.RECENT_MARKER)
     assert "睡着，挂着 99+ 个唤醒" in worst
-    assert worst.count("；") == 4  # 5 条行动
-    for line in worst.split("最近：", 1)[1].split("；"):
-        assert "主动发消息" in line
-        assert "→" in line
+    action_lines = [line for line in worst.splitlines() if "主动发消息" in line]
+    assert len(action_lines) == 5
+    assert all("→" in line for line in action_lines)
 
 
 def test_recent_block_is_shorter_when_there_is_nothing():
     block = prompts.recent_block("醒着，挂着 0 个唤醒", [])
-    assert "最近没有行动记录" in block
+    assert block.splitlines() == [prompts.RECENT_MARKER, "当前状态：醒着，挂着 0 个唤醒"]
     assert len(block) < len(prompt_sizes.worst_case_recent())
 
 
@@ -65,9 +67,13 @@ def test_cli_json_output():
     )
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
-    assert set(payload) == {"total", "within_limit"}
+    assert set(payload) == {
+        "total", "within_limit", "review_guidance", "review_limit", "review_within_limit"
+    }
     assert payload["total"] <= 1200
     assert payload["within_limit"] is True
+    assert payload["review_guidance"] <= payload["review_limit"] == 400
+    assert payload["review_within_limit"] is True
 
 
 def test_cli_returns_one_when_over_limit(monkeypatch, capsys):
@@ -79,6 +85,17 @@ def test_cli_returns_one_when_over_limit(monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["total"] > 1
     assert payload["within_limit"] is False
+    assert payload["review_within_limit"] is True
+
+
+def test_cli_returns_one_when_only_review_is_over_limit(monkeypatch, capsys):
+    monkeypatch.setattr(prompt_sizes, "REVIEW_LIMIT", 1)
+
+    assert prompt_sizes.main(["--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["within_limit"] is True
+    assert payload["review_guidance"] > payload["review_limit"] == 1
+    assert payload["review_within_limit"] is False
 
 
 def test_guidance_injected_only_in_private_chat(tmp_path):

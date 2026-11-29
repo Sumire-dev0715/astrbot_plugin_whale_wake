@@ -15,11 +15,11 @@ J0 结论（ROUND7-J0-VERIFY.md 问题 1）：工具里置
   对象身份、再按指纹找边界；找不到就不乱截，但会单独清掉 AstrBot abort
   收尾追加的两条脚手架消息并补上「（这次我选择不回）」，免得用户没说过
   的话进历史。
-- 模型如果在调用 wake_skip 的同一个响应里带了文字，这段文字会在工具执行
+- 模型如果在调用 whale_skip_reply 的同一个响应里带了文字，这段文字会在工具执行
   前先发出去（PLAN 3.13.2 的重跑复核）。这时保留发出的文字，不再追加
   标记；同时把 AstrBot 的 abort 脚手架（Stop output. / Output stopped.）
   和 tool_calls 脚手架去掉，免得下一轮重放用户没发过的消息，也免得
-  wake_skip 的 reason 留在历史里。
+  whale_skip_reply 的 reason 留在历史里。
 
 公开 API 没有导出 ``astrbot.core.agent.message`` 的 Message / TextPart，
 这里不 import 非公开模块：新消息用本轮已有消息对象的类构造，形状与
@@ -160,7 +160,7 @@ def _clean_abort_scaffold(messages: list) -> str:
 
 
 def _sent_assistant_texts(tail: list) -> list[str]:
-    """本轮在调用 wake_skip 之前已经说出口的文字。
+    """本轮在调用 whale_skip_reply 之前已经说出口的文字。
 
     AstrBot 在工具执行前就发出了同一个响应里的文字（先 yield llm_result，
     再执行工具），并把这段文字记进 assistant(tool_calls) 消息。工具循环

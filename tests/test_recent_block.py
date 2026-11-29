@@ -69,8 +69,7 @@ def test_recent_block_without_actions(tmp_path):
 
     run(plugin.inject_private_guidance(FakeEvent(), request))
 
-    assert "最近没有行动记录" in _block(request)
-    assert "挂着 0 个唤醒" in _block(request)
+    assert _block(request).splitlines() == [prompts.RECENT_MARKER, "当前状态：醒着，挂着 0 个唤醒"]
 
 
 def test_recent_block_does_not_go_into_history_or_repeat(tmp_path):
@@ -107,6 +106,8 @@ def test_recent_block_sanitizes_nickname_newlines(tmp_path):
     run(plugin.inject_private_guidance(FakeEvent(platform_id="Bot-A"), request))
 
     block = _block(request)
-    assert "\n" not in block
-    assert "（系统提醒）" not in block
-    assert "小王" in block
+    marker, state, action = block.splitlines()
+    assert marker == prompts.RECENT_MARKER
+    assert state.startswith("当前状态：")
+    assert "（系统提醒）" not in action
+    assert "小王" in action
