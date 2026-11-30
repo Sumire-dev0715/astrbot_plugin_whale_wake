@@ -422,7 +422,8 @@
         td(item.time),
         td(item.label),
         td(item.platformId),
-        td(item.peerName || "—"),
+        td(item.actorName || "—"),
+        td(item.peerId || "—"),
         td(item.target || "—"),
         td(item.reason || "—"),
         td(item.umo || "—")
@@ -430,9 +431,9 @@
     });
     return h("section", { class: "card" }, [
       h("h2", {}, ["行动记录"]),
-      h("p", { class: "hint" }, ["只记动作、会话与对方称呼/目标，不记消息正文。"]),
+      h("p", { class: "hint" }, ["记录操作人、对方 QQ 号及行动结果。"]),
       renderFilters(),
-      table(["时间", "动作", "平台", "对方", "目标", "原因", "会话"], rows, "没有符合条件的记录。")
+      table(["时间", "动作", "平台", "操作人", "对方", "目标", "原因", "会话"], rows, "没有符合条件的记录。")
     ]);
   }
 
