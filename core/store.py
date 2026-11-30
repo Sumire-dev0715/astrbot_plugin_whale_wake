@@ -3,7 +3,7 @@
 状态放在插件数据目录下的一个 SQLite 文件里，这是"记忆不用 SQLite"的
 例外，只针对鲸醒自己的状态。表覆盖：
 
-- ``actions``          行动记录：只记动作，不记消息正文与记忆正文，全量保留；
+- ``actions``          行动记录：只记动作，不记消息正文与记忆正文，按 ``action_keep_days`` 保留；
 - ``pending_wakes``    待唤醒：她自己约的唤醒，睡眠与自我唤醒用；
 - ``unread``           未读：睡着时收到的私聊消息按会话记数；
 - ``blocks``           拉黑：按 platform_id + sender_id 记；
@@ -65,6 +65,8 @@ MIN_THREAD_REPLY_DELAY_SECONDS = 0
 MAX_THREAD_REPLY_DELAY_SECONDS = 120
 DEFAULT_ACTION_KEEP_DAYS = 365
 ACTION_KEEP_FOREVER = 0
+# 清理行动记录时每批删除的条数：分批提交，别让一次 DELETE 长时间占住写锁
+PURGE_BATCH_SIZE = 5000
 
 # 3.13.6 列出的全部动作。醒来、睡下、不回、约唤醒、取消唤醒、被唤醒、
 # 主动发消息、拉黑、解除拉黑都由对应路径写入。另加唤醒跳过：对方一直没回、
@@ -403,7 +405,7 @@ def _config_int(
     raw = _config_value(config, key, default)
     try:
         value = int(float(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         value = default
     if maximum is not None:
         value = min(value, maximum)
@@ -546,7 +548,7 @@ class StateStore:
         """
         try:
             days = int(float(keep_days))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
         if days <= ACTION_KEEP_FOREVER:
             return 0
@@ -554,10 +556,19 @@ class StateStore:
 
     def _purge_old_actions(self, keep_days: int) -> int:
         cutoff = time.time() - keep_days * 24 * 60 * 60
+        removed = 0
         with closing(self._connect()) as conn:
-            cursor = conn.execute("DELETE FROM actions WHERE ts < ?", (cutoff,))
-            conn.commit()
-            return int(cursor.rowcount)
+            while True:
+                cursor = conn.execute(
+                    "DELETE FROM actions WHERE id IN "
+                    "(SELECT id FROM actions WHERE ts < ? LIMIT ?)",
+                    (cutoff, PURGE_BATCH_SIZE),
+                )
+                conn.commit()
+                removed += int(cursor.rowcount)
+                if cursor.rowcount < PURGE_BATCH_SIZE:
+                    break
+        return removed
 
     # -------------------------------------------------------- 行动记录
 
@@ -668,6 +679,21 @@ class StateStore:
         with closing(self._connect()) as conn:
             conn.execute("DELETE FROM meta WHERE key = ?", (str(key),))
             conn.commit()
+
+    def replace_meta_and_delete(
+        self, values: Mapping[str, str], delete_keys: tuple[str, ...] = ()
+    ) -> None:
+        """一次事务里写若干 meta 并删掉旧键，中途出错整体回滚。"""
+        with closing(self._connect()) as conn, conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                [(str(key), str(value)) for key, value in values.items()],
+            )
+            if delete_keys:
+                conn.executemany(
+                    "DELETE FROM meta WHERE key = ?",
+                    [(str(key),) for key in delete_keys],
+                )
 
     def list_meta(self, prefix: str = "") -> list[tuple[str, str]]:
         """列出键以 prefix 开头的全局状态；meta 很小，直接在 Python 里筛。"""
@@ -893,15 +919,27 @@ class StateStore:
             conn.commit()
             return int(cursor.lastrowid or 0)
 
-    def read_thread_messages(self, thread_id: str) -> list[ThreadMessage]:
-        """按轮次从早到晚读一条线程的全部消息。"""
+    def read_thread_messages(
+        self,
+        thread_id: str,
+        *,
+        platform_id: str | None = None,
+        now: float | None = None,
+    ) -> list[ThreadMessage]:
+        """按轮次从早到晚读一条线程尚未到期的消息，可按机器人过滤。"""
+        moment = time.time() if now is None else float(now)
+        sql = (
+            "SELECT id, thread_id, platform_id, source_umo, target_umo, "
+            "turn, content, ts, expires_at FROM thread_messages "
+            "WHERE thread_id = ? AND expires_at > ?"
+        )
+        params: list = [str(thread_id or ""), moment]
+        if platform_id is not None:
+            sql += " AND platform_id = ?"
+            params.append(str(platform_id))
+        sql += " ORDER BY turn ASC, id ASC"
         with closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT id, thread_id, platform_id, source_umo, target_umo, "
-                "turn, content, ts, expires_at FROM thread_messages "
-                "WHERE thread_id = ? ORDER BY turn ASC, id ASC",
-                (str(thread_id or ""),),
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [
             ThreadMessage(
                 id=int(row["id"]),
@@ -917,12 +955,31 @@ class StateStore:
             for row in rows
         ]
 
-    def count_thread_turns(self, thread_id: str) -> int:
-        """一条线程已经有几条消息（双向合计）。"""
+    def count_thread_turns(
+        self,
+        thread_id: str,
+        *,
+        platform_id: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        """一条线程尚未到期的消息条数（双向合计），可按机器人过滤。"""
+        moment = time.time() if now is None else float(now)
+        sql = "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND expires_at > ?"
+        params: list = [str(thread_id or ""), moment]
+        if platform_id is not None:
+            sql += " AND platform_id = ?"
+            params.append(str(platform_id))
+        with closing(self._connect()) as conn:
+            row = conn.execute(sql, params).fetchone()
+        return int(row[0])
+
+    def count_thread_messages(self, *, now: float | None = None) -> int:
+        """全局尚未到期的线程消息总数；新建线程前判断 500 条上限用。"""
+        moment = time.time() if now is None else float(now)
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ?",
-                (str(thread_id or ""),),
+                "SELECT COUNT(*) FROM thread_messages WHERE expires_at > ?",
+                (moment,),
             ).fetchone()
         return int(row[0])
 

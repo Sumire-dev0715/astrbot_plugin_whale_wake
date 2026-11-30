@@ -30,7 +30,7 @@ def _write(state, thread_id, turn, content, *, ts, source=SOURCE, target=TARGET)
 
 def test_thread_messages_write_and_read_in_turn_order(tmp_path):
     state = _state(tmp_path)
-    now = 1_800_000_000.0
+    now = time.time()
     second = _write(state, "thread-1", 2, "第二句", ts=now + 1, source=TARGET, target=SOURCE)
     first = _write(state, "thread-1", 1, "第一句", ts=now)
     _write(state, "thread-2", 1, "别的线程", ts=now)
@@ -49,20 +49,63 @@ def test_thread_messages_write_and_read_in_turn_order(tmp_path):
 
 def test_count_thread_turns_counts_both_directions(tmp_path):
     state = _state(tmp_path)
+    now = time.time()
     assert state.count_thread_turns("thread-1") == 0
 
     for turn in range(1, 4):
         source, target = (SOURCE, TARGET) if turn % 2 else (TARGET, SOURCE)
-        _write(state, "thread-1", turn, str(turn), ts=1_000 + turn, source=source, target=target)
-    _write(state, "thread-2", 1, "另一条", ts=2_000)
+        _write(
+            state, "thread-1", turn, str(turn), ts=now + turn,
+            source=source, target=target,
+        )
+    _write(state, "thread-2", 1, "另一条", ts=now)
 
     assert state.count_thread_turns("thread-1") == 3
     assert state.count_thread_turns("thread-2") == 1
 
 
+def test_expired_thread_messages_are_not_read_or_counted(tmp_path):
+    state = _state(tmp_path)
+    now = time.time()
+    _write(state, "thread-1", 1, "已经到期", ts=now - store.THREAD_TTL_SECONDS - 1)
+    _write(state, "thread-1", 2, "还没到期", ts=now - 1)
+
+    # 不等 handoff 流量触发清理，读和计数也不把过期行算进来
+    assert [item.content for item in state.read_thread_messages("thread-1")] == ["还没到期"]
+    assert state.count_thread_turns("thread-1") == 1
+    # 行还在库里，显式 prune 才真正删除
+    assert state.prune_thread_messages(now) == 1
+    assert state.count_thread_messages(now=now) == 1
+
+
+def test_thread_queries_can_be_limited_to_one_platform(tmp_path):
+    state = _state(tmp_path)
+    now = time.time()
+    _write(state, "thread-1", 1, "Bot-A 的内容", ts=now)
+
+    assert [
+        item.content
+        for item in state.read_thread_messages("thread-1", platform_id=PLATFORM)
+    ] == ["Bot-A 的内容"]
+    assert state.read_thread_messages("thread-1", platform_id="Bot-B") == []
+    assert state.count_thread_turns("thread-1", platform_id=PLATFORM) == 1
+    assert state.count_thread_turns("thread-1", platform_id="Bot-B") == 0
+
+
+def test_count_thread_messages_counts_live_messages_across_threads(tmp_path):
+    state = _state(tmp_path)
+    now = time.time()
+    _write(state, "thread-1", 1, "一", ts=now)
+    _write(state, "thread-1", 2, "二", ts=now)
+    _write(state, "thread-2", 1, "三", ts=now)
+    _write(state, "thread-2", 2, "过期", ts=now - store.THREAD_TTL_SECONDS - 1)
+
+    assert state.count_thread_messages(now=now) == 3
+
+
 def test_prune_thread_messages_removes_only_expired(tmp_path):
     state = _state(tmp_path)
-    now = 1_800_000_000.0
+    now = time.time()
     _write(state, "expired", 1, "已经到期", ts=now - store.THREAD_TTL_SECONDS)
     _write(state, "alive", 1, "还没到期", ts=now - 1)
 
@@ -89,6 +132,8 @@ def _legacy_sleep_state(tmp_path):
     state.set_meta("sleeping", "1")
     state.set_meta("sleep_platform", "Bot-A")
     state.set_meta("sleep_until", repr(1_000_120.0))
+    state.set_meta("sleep_umo", SOURCE)
+    state.set_meta("sleep_peer", "旧称呼")
     return state
 
 
@@ -112,8 +157,30 @@ def test_legacy_sleep_migration_runs_and_writes_marker(tmp_path):
 
     assert plugin.store.get_meta(wake.META_LEGACY_SLEEP_MIGRATED) == "1"
     assert plugin.store.get_meta("sleeping") == ""
+    assert plugin.store.get_meta("sleep_platform") == ""
+    assert plugin.store.get_meta("sleep_until") == ""
+    assert plugin.store.get_meta("sleep_umo") == ""
+    assert plugin.store.get_meta("sleep_peer") == ""
     assert plugin.store.get_meta(f"{wake.SLEEPING_PREFIX}Bot-A") == "1"
+    assert plugin.store.get_meta(f"{wake.SLEEP_UMO_PREFIX}Bot-A") == SOURCE
+    assert plugin.store.get_meta(f"{wake.SLEEP_PEER_PREFIX}Bot-A") == "旧称呼"
     assert plugin.wake_runtime.is_sleeping("Bot-A") is True
+
+
+def test_legacy_sleep_migration_rolls_back_on_failure(tmp_path, monkeypatch):
+    _legacy_sleep_state(tmp_path)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("模拟写库失败")
+
+    monkeypatch.setattr(store.StateStore, "replace_meta_and_delete", fail)
+    plugin = make_plugin(tmp_path)
+
+    # 新键、旧键、标记都保持原样，下次加载可以重试
+    assert plugin.store.get_meta("sleeping") == "1"
+    assert plugin.store.get_meta("sleep_platform") == "Bot-A"
+    assert plugin.store.get_meta(f"{wake.SLEEPING_PREFIX}Bot-A") == ""
+    assert plugin.store.get_meta(wake.META_LEGACY_SLEEP_MIGRATED) == ""
 
 
 def test_clean_database_is_marked_as_migrated(tmp_path):
@@ -128,6 +195,7 @@ def test_purge_old_actions_keeps_everything_when_forever(tmp_path):
 
     assert run(state.purge_old_actions(0)) == 0
     assert run(state.purge_old_actions(-1)) == 0
+    assert run(state.purge_old_actions(float("inf"))) == 0
     assert [record.action for record in state.query_actions()] == [store.ACTION_SKIP]
 
 
@@ -139,6 +207,19 @@ def test_purge_old_actions_removes_only_records_older_than_limit(tmp_path):
 
     assert run(state.purge_old_actions(365)) == 1
     assert [record.id for record in state.query_actions()] == [fresh]
+
+
+def test_purge_old_actions_deletes_in_batches(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "PURGE_BATCH_SIZE", 2)
+    state = _state(tmp_path)
+    now = time.time()
+    for index in range(5):
+        state.record_action(
+            store.ACTION_SKIP, ts=now - 400 * 24 * 60 * 60 + index, umo=SOURCE
+        )
+
+    assert run(state.purge_old_actions(365)) == 5
+    assert state.query_actions() == []
 
 
 def test_config_readers_use_defaults_and_clamp_out_of_range():
@@ -157,6 +238,22 @@ def test_config_readers_use_defaults_and_clamp_out_of_range():
     assert store.read_action_keep_days({}) == store.DEFAULT_ACTION_KEEP_DAYS
     assert store.read_action_keep_days({"action_keep_days": 0}) == 0
     assert store.read_action_keep_days({"action_keep_days": -3}) == 0
+
+
+def test_config_readers_fall_back_on_infinite_values():
+    # JSON 里的 1e400 会解析成 inf，int(inf) 抛 OverflowError，不能冒到加载流程
+    assert (
+        store.read_max_handoff_turns({"max_handoff_turns": float("inf")})
+        == store.DEFAULT_MAX_HANDOFF_TURNS
+    )
+    assert (
+        store.read_thread_reply_delay_seconds({"thread_reply_delay_seconds": "1e400"})
+        == store.DEFAULT_THREAD_REPLY_DELAY_SECONDS
+    )
+    assert (
+        store.read_action_keep_days({"action_keep_days": "1e400"})
+        == store.DEFAULT_ACTION_KEEP_DAYS
+    )
 
 
 def test_config_readers_accept_the_wake_group():

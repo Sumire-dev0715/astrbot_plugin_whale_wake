@@ -203,7 +203,8 @@ class WakeRuntime:
         旧数据只有一个 ``sleeping`` / ``sleep_until`` 键；升级后如果还读
         全局键，一台机器人睡下会连带影响所有机器人。搬完就删旧键，只搬一次。
         处理完（包括本来就没有旧键）在 meta 里记 ``legacy_sleep_migrated``，
-        之后每次加载直接跳过；迁移中途出错时不写标记，下次重试。
+        之后每次加载直接跳过；新键、删除旧键与标记在同一个事务里写，
+        中途出错整体回滚，下次重试。
         """
         try:
             if self.store.get_meta(META_LEGACY_SLEEP_MIGRATED) == "1":
@@ -217,28 +218,25 @@ class WakeRuntime:
                 # 旧状态在、但不知道属于哪台机器人；不写标记，下次再试
                 return
             until = _as_float(self.store.get_meta(META_SLEEP_UNTIL))
-            self.store.set_meta(f"{SLEEPING_PREFIX}{platform_id}", "1")
-            self.store.set_meta(
-                f"{SLEEP_UNTIL_PREFIX}{platform_id}",
-                "" if until is None else repr(float(until)),
-            )
-            self.store.set_meta(
-                f"{SLEEP_UMO_PREFIX}{platform_id}",
-                self.store.get_meta(META_SLEEP_UMO),
-            )
-            self.store.set_meta(
-                f"{SLEEP_PEER_PREFIX}{platform_id}",
-                self.store.get_meta(META_SLEEP_PEER),
-            )
-            for key in (
+            old_keys = (
                 META_SLEEPING,
                 META_SLEEP_UNTIL,
                 META_SLEEP_PLATFORM,
                 META_SLEEP_UMO,
                 META_SLEEP_PEER,
-            ):
-                self.store.delete_meta(key)
-            self.store.set_meta(META_LEGACY_SLEEP_MIGRATED, "1")
+            )
+            self.store.replace_meta_and_delete(
+                {
+                    f"{SLEEPING_PREFIX}{platform_id}": "1",
+                    f"{SLEEP_UNTIL_PREFIX}{platform_id}": (
+                        "" if until is None else repr(float(until))
+                    ),
+                    f"{SLEEP_UMO_PREFIX}{platform_id}": self.store.get_meta(META_SLEEP_UMO),
+                    f"{SLEEP_PEER_PREFIX}{platform_id}": self.store.get_meta(META_SLEEP_PEER),
+                    META_LEGACY_SLEEP_MIGRATED: "1",
+                },
+                old_keys,
+            )
             logger.info(
                 LOG_PREFIX + f"睡眠状态已从全局键迁到机器人 {platform_id} 名下"
             )
