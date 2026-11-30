@@ -1403,26 +1403,12 @@ class WhaleWakePlugin(Star):
         return str(getattr(event, "role", "") or "") == "admin"
 
     def _is_wake_command(self, event: AstrMessageEvent) -> bool:
-        """这条消息是不是配置里的唤醒指令（WakingCheckStage 已去掉前缀）。"""
-        text = str(event.get_message_str() or "").strip()
-        return bool(text) and text in self._wake_command_names()
-
-    def _wake_command_names(self) -> set[str]:
-        configured = str(self._cfg("wake_command", DEFAULT_WAKE_COMMAND))
-        configured = configured.strip() or DEFAULT_WAKE_COMMAND
-        names = {configured}
-        prefixes = self._astrbot_config().get("wake_prefix")
-        if not isinstance(prefixes, list):
-            prefixes = ["/"]
-        for prefix in prefixes:
-            prefix = str(prefix or "")
-            if prefix and configured.startswith(prefix) and len(configured) > len(
-                prefix
-            ):
-                names.add(configured[len(prefix) :].strip())
-            if prefix and not configured.startswith(prefix):
-                names.add((prefix + configured).strip())
-        return {name for name in names if name}
+        """按原始消息精确匹配。WakingCheckStage 会改写事件上的 message_str。"""
+        text = getattr(getattr(event, "message_obj", None), "message_str", None)
+        configured = str(self._cfg("wake_command", DEFAULT_WAKE_COMMAND) or "")
+        return isinstance(text, str) and text.strip() == (
+            configured.strip() or DEFAULT_WAKE_COMMAND
+        )
 
     def _record(
         self,

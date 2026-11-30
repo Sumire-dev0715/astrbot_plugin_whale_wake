@@ -530,7 +530,7 @@ def test_restart_restores_pending_and_fires_missed_once(tmp_path):
 
 
 def test_wake_command_name_is_configurable(tmp_path):
-    plugin = make_plugin(tmp_path, wake={"wake_command": "/叫醒"})
+    plugin = make_plugin(tmp_path, wake={"wake_command": "  /wake up  "})
 
     filters = PluginClass.admin_wake.__astrbot_filters__
     permissions = [item for item in filters if item["kind"] == "permission_type"]
@@ -538,20 +538,28 @@ def test_wake_command_name_is_configurable(tmp_path):
     assert permissions[0]["args"] == (Filter.PermissionType.ADMIN,)
     assert permissions[0]["kwargs"].get("raise_error") is False
 
-    assert plugin._is_wake_command(FakeEvent(message_str="叫醒")) is True
-    assert plugin._is_wake_command(FakeEvent(message_str="wake")) is False
+    assert plugin._is_wake_command(FakeEvent(message_str="wake up")) is False
+    assert plugin._is_wake_command(FakeEvent(message_str="/wake")) is False
+    assert plugin._is_wake_command(FakeEvent(message_str="/wake  up")) is False
 
-    # 配置的名字真的能叫醒她
     _use_clock(plugin, FakeClock(1_000_000))
     run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
-    admin = FakeEvent(sender_id="999", admin=True, message_str="叫醒")
+    admin = FakeEvent(sender_id="999", admin=True, message_str="\t/wake up ")
+    admin.message_str = "wake up"
     run(plugin.admin_wake(admin))
     assert admin.is_stopped() is True
     assert plugin.wake_runtime.is_sleeping() is False
 
+    bare = make_plugin(tmp_path / "bare", wake={"wake_command": "wake"})
+    assert bare._is_wake_command(FakeEvent(message_str="wake")) is True
+    assert bare._is_wake_command(FakeEvent(message_str="/wake")) is False
+
+    rewritten = FakeEvent(message_str="ordinary")
+    rewritten.message_str = "/wake"
     default = make_plugin(tmp_path / "default")
-    assert default._is_wake_command(FakeEvent(message_str="wake")) is True
-    assert default._is_wake_command(FakeEvent(message_str="叫醒")) is False
+    assert not default._is_wake_command(rewritten)
+    rewritten.message_obj = None
+    assert not default._is_wake_command(rewritten)
 
 
 def test_whale_schedule_wakeup_docstring_covers_both_modes():

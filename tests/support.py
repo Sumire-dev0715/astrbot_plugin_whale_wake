@@ -160,8 +160,9 @@ class FakeContext:
 
 
 class FakeMessageObj:
-    def __init__(self, message_id: str = "1001"):
+    def __init__(self, message_id: str = "1001", message_str: str = ""):
         self.message_id = message_id
+        self.message_str = message_str
 
 
 class FakeComponent:
@@ -205,7 +206,7 @@ class FakeEvent:
             else f"{platform_id}:GroupMessage:{group_id}"
         )
         self.message_str = message_str
-        self.message_obj = FakeMessageObj(message_id)
+        self.message_obj = FakeMessageObj(message_id, message_str)
         self._components = list(components or [])
         self._extras: dict = {}
         self._stopped = False

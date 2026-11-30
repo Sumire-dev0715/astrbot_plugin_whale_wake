@@ -6,7 +6,8 @@
 
 - 被拉黑者发指令：指令不执行、事件被停；
 - 被拉黑者只发唤醒前缀：内置空 mention 处理器不会产生 ProviderRequest；
-- 未拉黑者发同一条指令：照常执行。
+- 未拉黑者发同一条指令：照常执行；
+- 睡着时只接受管理员发来的完整原始唤醒指令，普通私聊仍记未读。
 
 环境里没有 docker 或镜像时跳过。
 """
@@ -54,7 +55,23 @@ class Event(AstrMessageEvent):
         pass
 
 
+class ConversationManager:
+    def __init__(self):
+        self.history = {}
+
+    async def get_curr_conversation_id(self, umo):
+        return umo
+
+    async def get_conversation(self, umo, cid):
+        return types.SimpleNamespace(history=json.dumps(self.history.get(umo, [])))
+
+    async def update_conversation(self, umo, cid, *, history):
+        self.history[umo] = history
+
+
 class PluginContext:
+    conversation_manager = ConversationManager()
+
     def get_config(self, umo=None):
         return {"provider_settings": {}}
 
@@ -113,7 +130,7 @@ def make_event(text, sender_id="123"):
 
 cfg = copy.deepcopy(DEFAULT_CONFIG)
 cfg["wake_prefix"] = ["/"]
-cfg["admins_id"] = []
+cfg["admins_id"] = ["123", "999"]
 cfg["plugin_set"] = ["*"]
 cfg["platform_settings"]["empty_mention_waiting"] = True
 cfg["platform_settings"]["empty_mention_waiting_need_reply"] = True
@@ -139,10 +156,17 @@ async def run_event(text, sender_id):
     async for item in request_stage.process(event):
         yielded.append(type(item).__name__)
     return {
-        "activated": [name for name in activated if name in ("gate_blocked", "probe_command", "handle_empty_mention")],
+        "activated": [
+            name for name in activated
+            if name in ("gate_blocked", "admin_wake", "probe_command", "handle_empty_mention")
+        ],
         "yielded": yielded,
         "stopped": event.is_stopped(),
         "command_runs": len(COMMAND_RUNS),
+        "unread": sum(item.count for item in plugin.store.list_unread()),
+        "sleeping": plugin.wake_runtime.is_sleeping("Bot-A"),
+        "raw": event.message_obj.message_str,
+        "rewritten": event.message_str,
     }
 
 
@@ -150,6 +174,21 @@ async def main():
     blocked_command = await run_event("/wake_probe", "123")
     blocked_empty = await run_event("/", "123")
     allowed_command = await run_event("/wake_probe", "456")
+    plugin.wake_runtime.sleep(None, platform_id="Bot-A")
+    wake_commands = [
+        await run_event(text, sender)
+        for text, sender in (
+            ("wake", "999"),
+            ("wake up", "999"),
+            ("/wake up", "999"),
+            ("/wake", "456"),  # 非管理员
+            ("/wake", "123"),  # 拉黑的管理员
+            ("  /wake  ", "999"),
+        )
+    ]
+    plugin.config = {"wake": {"wake_command": "/wake up"}}
+    plugin.wake_runtime.sleep(None, platform_id="Bot-A")
+    configured_wake = await run_event("/wake up", "999")
     print(
         "GATE_JSON "
         + json.dumps(
@@ -157,6 +196,8 @@ async def main():
                 "blocked_command": blocked_command,
                 "blocked_empty": blocked_empty,
                 "allowed_command": allowed_command,
+                "wake_commands": wake_commands,
+                "configured_wake": configured_wake,
             },
             ensure_ascii=False,
         )
@@ -229,3 +270,16 @@ def test_gate_runs_before_commands_and_empty_mention():
 
     allowed_command = payload["allowed_command"]
     assert allowed_command["command_runs"] == 1  # 没拉黑的人照常执行
+
+    commands = payload["wake_commands"]
+    assert all(item["stopped"] for item in commands)
+    assert [item["sleeping"] for item in commands] == [True] * 5 + [False]
+    assert [item["unread"] for item in commands] == [1, 2, 3, 4, 4, 4]
+    assert commands[0]["raw"] == commands[0]["rewritten"] == "wake"
+    assert commands[2]["raw"] == "/wake up"
+    assert commands[2]["rewritten"] == "wake up"
+    assert commands[-1]["raw"] == "  /wake  "
+    assert commands[-1]["rewritten"] == "wake"
+    assert "admin_wake" not in commands[3]["activated"]
+    assert payload["configured_wake"]["sleeping"] is False
+    assert payload["configured_wake"]["rewritten"] == "wake up"

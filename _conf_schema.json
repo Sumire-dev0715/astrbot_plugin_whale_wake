@@ -7,7 +7,7 @@
       "wake_command": {
         "description": "唤醒指令",
         "type": "string",
-        "hint": "管理员在私聊里发这条消息叫醒她，默认 /wake。按整条消息匹配；AstrBot 的唤醒前缀会先去掉（默认发 /wake 时插件看到的是 wake）。",
+        "hint": "管理员在私聊里发这条消息叫醒她，默认 /wake。原始消息只去掉首尾空白，必须和配置完全一致。",
         "default": "/wake"
       },
       "sleep_request_times": {

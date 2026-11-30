@@ -65,7 +65,7 @@ def test_gate_blocks_blocked_admin_wake_command(tmp_path):
     run(plugin.whale_start_sleep(FakeEvent(sender_id="999"), ""))
     run(plugin.whale_block_contact(FakeEvent(sender_id="123"), "", ""))
 
-    admin = FakeEvent(sender_id="123", admin=True, message_str="wake")
+    admin = FakeEvent(sender_id="123", admin=True, message_str="/wake")
     run(plugin.gate_blocked(admin))
 
     assert admin.is_stopped()

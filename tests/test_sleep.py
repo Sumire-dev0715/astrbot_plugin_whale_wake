@@ -265,8 +265,9 @@ def test_admin_wake_command_passes_gate_and_wakes(tmp_path):
     run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
     star_tools.reset()
 
-    # WakingCheckStage 会把 /wake 的前缀去掉，监听器看到的是 wake
-    admin = FakeEvent(sender_id="999", admin=True, message_str="wake")
+    admin = FakeEvent(sender_id="999", admin=True, message_str="/wake")
+    # 模拟 WakingCheckStage 改写事件上的文字，保留消息对象上的原文。
+    admin.message_str = "wake"
     run(plugin.gate_blocked(admin))
     assert admin.is_stopped() is False  # 不会被当成未读吞掉
     assert plugin.store.list_unread()[0].count == 1
@@ -287,7 +288,7 @@ def test_non_admin_wake_command_does_not_wake(tmp_path):
     _sleep(plugin)
     run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
 
-    ordinary = FakeEvent(sender_id="123", admin=False, message_str="wake")
+    ordinary = FakeEvent(sender_id="123", admin=False, message_str="/wake")
     run(plugin.admin_wake(ordinary))
 
     assert ordinary.is_stopped() is False  # 监听器自己也不处理
