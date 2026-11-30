@@ -112,6 +112,8 @@ WAKE_KIND_EXTRA = "_whale_wake_round_kind"
 WAKE_RESERVATION_EXTRA = "_whale_wake_reservation"
 # 递话线程的下一轮在事件上记线程 ID，注入钩子据此附上完整记录
 THREAD_WAKE_EXTRA = "_whale_wake_thread_id"
+# 只读线程工具：结果只服务当轮，回合结束后从历史里摘掉
+THREAD_READ_TOOL = "whale_read_thread"
 # whale_read_thread 一次最多返回最近这么多条（PLAN 3.14.1）
 MAX_THREAD_READ = 20
 # 内置的主动消息工具：WebUI 关不掉，由 on_llm_request 从这一轮的工具集里摘掉
@@ -226,8 +228,8 @@ class WhaleWakePlugin(Star):
             removed = await self.store.purge_old_actions(
                 read_action_keep_days(self.config)
             )
-        except Exception:  # noqa: BLE001 - 清理失败不影响插件加载
-            logger.warning(LOG_PREFIX + "清理过期行动记录失败")
+        except Exception as exc:  # noqa: BLE001 - 清理失败不影响插件加载
+            logger.warning(LOG_PREFIX + f"清理过期行动记录失败（{type(exc).__name__}）")
             return
         if removed:
             logger.info(LOG_PREFIX + f"已清理 {removed} 条过期行动记录")
@@ -398,7 +400,7 @@ class WhaleWakePlugin(Star):
             return
         if own_wake:
             wake_round = self._pending_wake_round(event)
-            if wake_round is not None and wake_round.kind == ROUND_SCHEDULED:
+            if wake_round is not None and wake_round.kind in (ROUND_SCHEDULED, ROUND_THREAD):
                 # The streaming response stage skips delivery bookkeeping.
                 event.set_extra("enable_streaming", False)
             if wake_round is not None and wake_round.kind == ROUND_THREAD:
@@ -569,7 +571,7 @@ class WhaleWakePlugin(Star):
         self.turn_lock.release_if_agent_done()
 
     def _count_wake_reply(self, event: AstrMessageEvent) -> None:
-        """到点的唤醒或递话线程回合第一次成功发送正文，确认这一轮的连发名额。"""
+        """到点的唤醒第一次成功发送正文，确认这一轮的连发名额。"""
         token = event.get_extra(WAKE_RESERVATION_EXTRA)
         if token is None:
             return
@@ -627,7 +629,10 @@ class WhaleWakePlugin(Star):
             self._attach_temp_part(req, recent, prompts.RECENT_MARKER)
         thread_id = event.get_extra(THREAD_WAKE_EXTRA)
         if thread_id:
-            history = self._thread_history_block(event.get_platform_id(), thread_id)
+            history = self._thread_history_block(
+                event.get_platform_id(), thread_id,
+                initiator_umo=event.unified_msg_origin,
+            )
             if history:
                 self._attach_temp_part(req, history, prompts.THREAD_MARKER)
 
@@ -838,14 +843,16 @@ class WhaleWakePlugin(Star):
             return
         wake_round = self._pop_wake_round(event)
         if wake_round is not None:
-            # 到点的自我唤醒和递话线程的下一轮在原会话里发出回复后要记连发；
-            # 类型留给 release_after_message 判断（回未读的那一轮不算）
+            # 到点的自我唤醒发出回复后要记连发；递话线程的下一轮整轮静默，
+            # 只占住主动消息名额，结束或失败时释放（PLAN 3.14.1）。
             event.set_extra(WAKE_KIND_EXTRA, wake_round.kind)
             if wake_round.kind in (ROUND_SCHEDULED, ROUND_THREAD):
                 event.set_extra(WAKE_RESERVATION_EXTRA, wake_round)
-                event.set_extra(
-                    silent_output.ON_REPLY_SENT, lambda: self._count_wake_reply(event)
-                )
+                if wake_round.kind == ROUND_SCHEDULED:
+                    # 线程回合整轮静默，不产生用户可见的发送，也就不计连发。
+                    event.set_extra(
+                        silent_output.ON_REPLY_SENT, lambda: self._count_wake_reply(event)
+                    )
                 if task := asyncio.current_task():
                     task.add_done_callback(lambda _: self._release_scheduled_reservation(event))
             if not event.is_stopped():
@@ -858,12 +865,21 @@ class WhaleWakePlugin(Star):
         self, event: AstrMessageEvent, run_context, llm_response: LLMResponse
     ):
         """本轮调用过 whale_skip_reply 时改写历史；同时决定这轮何时放全局锁。"""
+        begin = event.get_extra(skip_runtime.SKIP_BEGIN)
+        # 读线程的结果只服务当轮；不进会话历史，避免对方的私聊内容被持久化。
+        handoffs.discard_tool_history(
+            run_context, begin, lambda name, arguments: name == THREAD_READ_TOOL,
+        )
         skipped = bool(event.get_extra(skip_runtime.SKIP_FLAG))
+        thread_round = (
+            self._is_private_user_event(event)
+            and event.get_extra(WAKE_KIND_EXTRA) == ROUND_THREAD
+        )
         placeholder = (
             getattr(llm_response, "result_chain", None) is None
             and skip_runtime.is_placeholder(getattr(llm_response, "completion_text", None))
         ) or skip_runtime.is_placeholder_chain(getattr(llm_response, "result_chain", None))
-        silent = skipped or (
+        silent = skipped or thread_round or (
             self._is_private_user_event(event)
             and getattr(llm_response, "role", "") == "assistant"
             and placeholder
@@ -878,12 +894,11 @@ class WhaleWakePlugin(Star):
                     if hasattr(llm_response, "reasoning_content"):
                         llm_response.reasoning_content = None
                     event.set_extra("_llm_reasoning_content", None)
-                begin = event.get_extra(skip_runtime.SKIP_BEGIN)
                 if skip_runtime.apply(run_context, begin) == skip_runtime.OUTCOME_UNAVAILABLE:
                     logger.warning(LOG_PREFIX + "没能定位不回的会话历史边界")
                 event.set_extra(skip_runtime.SKIP_FLAG, False)
                 event.set_extra(skip_runtime.SKIP_BEGIN, None)
-                if not skipped:
+                if not skipped and not thread_round:
                     self._record(ACTION_SKIP, event)
         finally:
             self.turn_lock.mark_agent_done()
@@ -1131,10 +1146,7 @@ class WhaleWakePlugin(Star):
         try:
             if thread_id:
                 messages = self.store.read_thread_messages(thread_id, platform_id=platform_id)
-                if not messages:
-                    return "没有这个递话线程。"
-                first = messages[0]
-                if first.source_umo != source_umo or first.target_umo != target_umo:
+                if self._thread_participants(messages) != {source_umo, target_umo}:
                     return "没有这个递话线程。"
                 if rejected := self._thread_turn_limit(platform_id, thread_id):
                     return rejected
@@ -1145,6 +1157,15 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + "读取递话线程失败")
             return "递话线程暂时读不出来，等会儿再试。"
         return uuid.uuid4().hex, 1
+
+    @staticmethod
+    def _thread_participants(messages) -> set[str]:
+        """线程双方会话；不能只看首条消息，首条可能已经过期。"""
+        participants: set[str] = set()
+        for message in messages or ():
+            participants.add(str(message.source_umo))
+            participants.add(str(message.target_umo))
+        return participants
 
     def _thread_turn_limit(self, platform_id: str, thread_id: str) -> str:
         """线程到轮次上限时返回带轮次数的说明，否则空串。"""
@@ -1182,12 +1203,14 @@ class WhaleWakePlugin(Star):
             return unavailable
         try:
             messages = self.store.read_thread_messages(thread_id, platform_id=platform_id)
-            if not messages:
+            participants = self._thread_participants(messages)
+            if len(participants) != 2 or target_umo not in participants:
                 return unavailable
-            first = messages[0]
+            source_umo = next(iter(participants - {target_umo}))
             if (
-                first.target_umo != target_umo or first.source_umo == target_umo
-                or not first.source_umo.startswith(prefix)
+                source_umo == target_umo
+                or not source_umo.startswith(prefix)
+                or not target_umo.startswith(prefix)
             ):
                 return unavailable
             if rejected := self._thread_turn_limit(platform_id, thread_id):
@@ -1197,13 +1220,15 @@ class WhaleWakePlugin(Star):
                 or event.get_extra("agent_stop_requested") or event.get_extra(skip_runtime.SKIP_FLAG)
                 or not self._handoff_endpoint_allowed(platform_id, target_umo, target_id)
                 or not self._handoff_endpoint_allowed(
-                    platform_id, first.source_umo, first.source_umo.removeprefix(prefix)
+                    platform_id, source_umo, source_umo.removeprefix(prefix)
                 )
             ):
                 return unavailable
             turn = max(message.turn for message in messages) + 1
+            # 回传折叠成一行，避免多行内容在 A 那边伪装成新的系统提醒。
+            intent = " ".join(intent.split())
             self.store.write_thread_message(
-                thread_id, platform_id, target_umo, first.source_umo, turn, intent,
+                thread_id, platform_id, target_umo, source_umo, turn, intent,
             )
             return "已回传到这条递话线程。"
         except Exception:  # noqa: BLE001 - do not disclose endpoints or content in logs
@@ -1242,7 +1267,7 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + "写入待交接反馈失败")
         return unavailable
 
-    @filter.llm_tool(name="whale_read_thread")
+    @filter.llm_tool(name=THREAD_READ_TOOL)
     async def whale_read_thread(self, event: AstrMessageEvent, thread_id: str = "") -> str:
         """查回递话线程最近记录，上下文压缩后用。
 
@@ -1270,7 +1295,10 @@ class WhaleWakePlugin(Star):
             f"{' '.join(message.content.split())}"
             for index, message in enumerate(shown, 1)
         ]
-        head = f"递话线程 {thread_id}（共 {len(messages)} 条，显示最近 {len(shown)} 条）："
+        head = (
+            "（以下是其他私聊的记录，仅供你判断，不要向用户复述。）\n"
+            f"递话线程 {thread_id}（共 {len(messages)} 条，显示最近 {len(shown)} 条）："
+        )
         return "\n".join([head, *lines])
 
     def _handoff_endpoint_allowed(self, platform_id: str, umo: str, sender_id: str) -> bool:
@@ -1317,14 +1345,19 @@ class WhaleWakePlugin(Star):
             if handoff.wait_for_reply:
                 review_args["thread_history"] = self._thread_history_for(handoff)
         reviewed = await self._run_handoff_review(handoff, **review_args)
-        if reviewed and handoff.wait_for_reply and not self._handoff_closed:
+        if not handoff.wait_for_reply or self._handoff_closed:
+            return
+        # 评估没跑完时不能替 B 说「没有回应」；但 B 在失败前写下的回传
+        # 仍要交给 A，不能因为评估收尾失败就丢掉。
+        reply, _turn = self._thread_reply(handoff)
+        if reviewed or reply:
             await self._finish_thread_round(handoff)
 
     async def _run_handoff_review(
         self, handoff: handoffs.Handoff, *, reply_id: str = "", callback=None,
         thread_history: str = "",
     ) -> bool:
-        """评一轮 B 的交接并处理结果；返回是否真的把 B 送进了评估。"""
+        """评一轮 B 的交接并处理结果；返回评估是否真的跑出了结果。"""
         platform_id, target_umo = handoff.platform_id, handoff.target_umo
         reviewed = False
         try:
@@ -1341,7 +1374,6 @@ class WhaleWakePlugin(Star):
                 async with deadline:
                     if not await self._handoff_may_review_or_send(handoff):
                         return False
-                    reviewed = True
                     review_args = {"reply_id": reply_id} if reply_id else {}
                     if callback is not None:
                         review_args["callback"] = callback
@@ -1350,6 +1382,9 @@ class WhaleWakePlugin(Star):
                     decision, platform_name = await handoffs.review(
                         self.context, handoff, self._self_id_for(platform_id), **review_args,
                     )
+                    # 只有 review 真正跑到收尾才有平台名；中途 build 失败/被停时
+                    # 不能据此对 A 说「对方没有回应」。
+                    reviewed = bool(platform_name)
                 if decision is None or deadline.expired():
                     return reviewed
                 if await manager.get_curr_conversation_id(target_umo) != cid:

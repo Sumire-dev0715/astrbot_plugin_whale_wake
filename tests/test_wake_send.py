@@ -1056,3 +1056,47 @@ def test_initialize_purges_old_actions_without_blocking_startup(tmp_path):
 
     run(load())
     assert [record.action for record in plugin.store.query_actions()] == [store.ACTION_SKIP]
+
+
+def test_initialize_returns_before_the_purge_finishes(tmp_path, monkeypatch):
+    plugin, _, _ = _plugin(tmp_path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_purge(days):
+        started.set()
+        await release.wait()
+        return 0
+
+    monkeypatch.setattr(plugin.store, "purge_old_actions", slow_purge)
+
+    async def load():
+        await plugin.initialize()
+        await started.wait()
+        assert plugin._purge_task is not None and not plugin._purge_task.done()
+        release.set()
+        await plugin._purge_task
+
+    run(load())
+
+
+def test_terminate_cancels_the_pending_purge(tmp_path, monkeypatch):
+    plugin, _, _ = _plugin(tmp_path)
+    started = asyncio.Event()
+
+    async def hanging_purge(days):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(plugin.store, "purge_old_actions", hanging_purge)
+
+    async def load_and_stop():
+        await plugin.initialize()
+        await started.wait()
+        task = plugin._purge_task
+        assert task is not None
+        await plugin.terminate()
+        assert task.cancelled()
+        assert plugin._purge_task is None
+
+    run(load_and_stop())

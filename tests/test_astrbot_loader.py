@@ -68,6 +68,7 @@ from astrbot.core.star.star_handler import (  # noqa: E402
 )
 
 import astrbot.builtin_stars.astrbot.main as builtin_main  # noqa: E402,F401
+import astrbot_plugin_whale_wake.core.handoff as handoff_module  # noqa: E402
 import astrbot_plugin_whale_wake.core.skip as skip_module  # noqa: E402
 
 REASON = "对方说了 AAA 这句原文"
@@ -170,6 +171,33 @@ asyncio.run(plugin.remember_turn_start(hook_event, hook_context))
 hook_context.messages.extend(scaffold())
 hook_event.set_extra(skip_module.SKIP_FLAG, True)
 asyncio.run(plugin.rewrite_skip_turn(hook_event, hook_context, None))
+
+# 读线程的工具交换在真实 Message 结构上也要能整组摘掉，结果不进历史。
+read_context = types.SimpleNamespace(
+    messages=[
+        Message(role="system", content="测试人设"),
+        Message(role="user", content=[TextPart(text="你好")]),
+        Message(
+            role="assistant",
+            content=None,
+            tool_calls=[{
+                "id": "read-1",
+                "function": {"name": "whale_read_thread", "arguments": "{}"},
+            }],
+        ),
+        Message(role="tool", content="其他私聊的内容", tool_call_id="read-1"),
+        Message(role="assistant", content=[TextPart(text="正式回复")]),
+    ]
+)
+handoff_module.discard_tool_history(
+    read_context,
+    types.SimpleNamespace(original=tuple(read_context.messages[:2])),
+    lambda name, arguments: name == "whale_read_thread",
+)
+read_roles = [message.role for message in read_context.messages]
+read_dump = json.dumps(
+    [message.model_dump() for message in read_context.messages], ensure_ascii=False
+)
 
 
 async def delivery_probe(should_skip, streaming, *, fail=False, fail_send=False, placeholder=False):
@@ -321,6 +349,10 @@ print(
                 "hook_roles": [m.role for m in hook_context.messages],
                 "hook_marker": hook_context.messages[-1].model_dump(),
             },
+            "read_history": {
+                "roles": read_roles,
+                "has_content": "其他私聊的内容" in read_dump,
+            },
         }
     )
 )
@@ -451,3 +483,8 @@ def test_astrbot_loads_plugin_and_registers_nine_tools():
     assert payload["skip"]["compressed_roles"] == ["system", "user"]
     # 真实的 on_agent_done 钩子走一遍
     assert payload["skip"]["hook_roles"] == ["system", "user"]
+    # 读线程的工具交换从历史里摘掉，正文不留下
+    assert payload["read_history"] == {
+        "roles": ["system", "user", "assistant"],
+        "has_content": False,
+    }

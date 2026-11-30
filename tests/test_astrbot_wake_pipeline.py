@@ -191,6 +191,17 @@ async def main():
     assembled = await real_req.assemble_context()
     assert deferred_note in str(assembled)
     saved = dump_messages_with_checkpoints(bind_checkpoint_messages([assembled]))
+    # 线程历史块只进当轮请求，不随真实用户消息写进会话历史。
+    plugin.store.write_thread_message(
+        "thread-pipeline", "Bot-A", "Bot-A:FriendMessage:123",
+        "Bot-A:FriendMessage:456", 1, "来自另一个私聊的内容",
+    )
+    real.set_extra(plugin_main.THREAD_WAKE_EXTRA, "thread-pipeline")
+    await plugin.inject_private_guidance(real, real_req)
+    thread_assembled = await real_req.assemble_context()
+    thread_saved = dump_messages_with_checkpoints(
+        bind_checkpoint_messages([thread_assembled])
+    )
     await call_event_hook(
         real, EventType.OnAgentDoneEvent, None,
         LLMResponse(role="assistant", completion_text="已处理"),
@@ -215,6 +226,12 @@ async def main():
                 "prompt": request.prompt,
                 "deferred_tools": real_req.func_tool.names(),
                 "saved": saved,
+                "thread_assembled": "来自另一个私聊的内容" in json.dumps(
+                    thread_assembled, ensure_ascii=False
+                ),
+                "thread_saved": "来自另一个私聊的内容" in json.dumps(
+                    thread_saved, ensure_ascii=False
+                ),
             },
             ensure_ascii=False,
         )
@@ -281,6 +298,9 @@ def test_synthetic_wake_round_reaches_on_llm_request():
     assert payload["tools"] == ["whale_skip_reply"]
     assert payload["deferred_tools"] == ["whale_handoff_to_chat", "whale_skip_reply", "memory_write"]
     assert payload["saved"][0]["content"] == [{"type": "text", "text": "真实用户正文"}]
+    # 线程历史进当轮上下文，但 _no_save 让它不落会话历史
+    assert payload["thread_assembled"] is True
+    assert payload["thread_saved"] is False
     # 前提锁在镜像源码上：内置工具在 build_main_agent 里加，钩子在 build 之后
     assert payload["strip_order"] == {
         "build_adds_send_tool": True,
