@@ -171,6 +171,68 @@ hook_context.messages.extend(scaffold())
 hook_event.set_extra(skip_module.SKIP_FLAG, True)
 asyncio.run(plugin.rewrite_skip_turn(hook_event, hook_context, None))
 
+
+async def delivery_probe(should_skip, streaming):
+    from astrbot.core.astr_agent_run_util import run_agent
+    from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
+    from astrbot.core.message.message_event_result import MessageChain
+    from astrbot_plugin_whale_wake.core.silent_output import ENABLED
+
+    assert internal.run_agent is not run_agent or hasattr(run_agent, "__wrapped__")
+    output = []
+    event = HookEvent()
+    event.set_extra(ENABLED, True)
+    event.get_platform_id = event.get_platform_name = lambda: "webchat"
+    event.is_stopped = lambda: False
+    event.trace = types.SimpleNamespace(record=lambda *args, **kwargs: None)
+    event.set_result = lambda result: setattr(event, "result", result)
+    event.get_result = lambda: getattr(event, "result", None)
+    event.clear_result = lambda: event.set_result(None)
+
+    async def send(chain):
+        output.append(chain.get_plain_text())
+
+    event.send = send
+
+    class Runner:
+        run_context = types.SimpleNamespace(context=types.SimpleNamespace(event=event))
+        finished = False
+        def done(self):
+            return self.finished
+        def request_stop(self):
+            pass
+        async def step(self):
+            yield types.SimpleNamespace(
+                type="streaming_delta" if streaming else "llm_result",
+                data={"chain": MessageChain().message("草稿")},
+            )
+            yield types.SimpleNamespace(type="tool_call", data={"chain": MessageChain().message("工具状态")})
+            assert output == []
+            self.finished = True
+            if should_skip:
+                event.set_extra(skip_module.SUPPRESSED, True)
+                yield types.SimpleNamespace(type="aborted", data={})
+            else:
+                yield types.SimpleNamespace(
+                    type="streaming_delta" if streaming else "llm_result",
+                    data={"chain": MessageChain().message("正式回复")},
+                )
+
+    runner = Runner()
+    runner.streaming = streaming
+    async for chain in internal.run_agent(runner):
+        if chain.chain:
+            if not streaming:
+                assert event.get_result().chain == chain.chain
+            output.append(chain.get_plain_text())
+    assert event.send is send
+    return output
+
+assert asyncio.run(delivery_probe(True, False)) == []
+assert asyncio.run(delivery_probe(True, True)) == []
+assert asyncio.run(delivery_probe(False, False)) == ["草稿", "工具状态", "正式回复"]
+assert asyncio.run(delivery_probe(False, True)) == ["草稿", "工具状态", "正式回复"]
+
 ours = [
     handler
     for handler in star_handlers_registry.star_handlers_map.values()
@@ -208,7 +270,7 @@ print(
             "skip": {
                 "rewritten": rewritten_outcome,
                 "rewritten_roles": [m.role for m in rewritten.messages],
-                "marker": rewritten.messages[-1].model_dump(),
+                "last_user": rewritten.messages[-1].model_dump(),
                 "kept": kept_outcome,
                 "kept_roles": [m.role for m in kept.messages],
                 "kept_text": kept.messages[-1].content[0].text,
@@ -320,23 +382,15 @@ def test_astrbot_loads_plugin_and_registers_eight_tools():
     assert payload["builtin_priority"] == sys.maxsize - 1
     # 不回的历史改写用真实的 Message / TextPart 跑一遍
     assert payload["skip"]["rewritten"] == "rewritten"
-    assert payload["skip"]["rewritten_roles"] == ["system", "user", "assistant"]
-    assert payload["skip"]["marker"] == {
-        "role": "assistant",
-        "content": [{"type": "text", "text": "（这次我选择不回）"}],
-    }
+    assert payload["skip"]["rewritten_roles"] == ["system", "user"]
     # 已经说出文字：保留文字，去掉 abort 脚手架、tool_calls 和 reason
-    assert payload["skip"]["kept"] == "kept_text"
-    assert payload["skip"]["kept_roles"] == ["system", "user", "assistant"]
-    assert payload["skip"]["kept_text"] == "已经说出口的话"
+    assert payload["skip"]["kept"] == "rewritten"
+    assert payload["skip"]["kept_roles"] == ["system", "user"]
+    assert payload["skip"]["kept_text"] == "你好"
     assert payload["skip"]["kept_has_reason"] is False
     assert payload["skip"]["kept_has_tool_calls"] is False
     # 压缩替换 messages 后仍按当前用户消息找到边界
     assert payload["skip"]["compressed"] == "rewritten"
-    assert payload["skip"]["compressed_roles"] == ["system", "user", "assistant"]
+    assert payload["skip"]["compressed_roles"] == ["system", "user"]
     # 真实的 on_agent_done 钩子走一遍
-    assert payload["skip"]["hook_roles"] == ["system", "user", "assistant"]
-    assert payload["skip"]["hook_marker"] == {
-        "role": "assistant",
-        "content": [{"type": "text", "text": "（这次我选择不回）"}],
-    }
+    assert payload["skip"]["hook_roles"] == ["system", "user"]

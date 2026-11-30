@@ -58,6 +58,7 @@ from astrbot.api.star import Context, Star, StarTools
 from .core import handoff as handoffs
 from .core import prompts
 from .core import segmentation
+from .core import silent_output
 from .core import skip as skip_runtime
 from .core.sleep_request import fixed_times
 from .core.session_lock import acquire_lock, hold_lock
@@ -151,7 +152,12 @@ class WhaleWakePlugin(Star):
         super().__init__(context, config)
         self.config = config if config is not None else {}
         self._init_state(Path(StarTools.get_data_dir(PLUGIN_NAME)))
-        self._check_astrbot_switches()
+        self._silent_output = silent_output.install()
+        try:
+            self._silent_output.__enter__()
+        except ImportError:
+            self._silent_output = None
+            logger.warning(LOG_PREFIX + "无法启用鲸醒静默输出缓冲")
         self._check_astrbot_runner()
         self._check_wake_environment()
         # 管理页：拉黑名单/解封、待唤醒/取消、行动记录与睡眠状态
@@ -203,6 +209,8 @@ class WhaleWakePlugin(Star):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.turn_lock.close()
+        if guard := getattr(self, "_silent_output", None):
+            guard.__exit__(None, None, None)
 
     @filter.on_astrbot_loaded()
     async def start_wake_runtime(self):
@@ -266,38 +274,6 @@ class WhaleWakePlugin(Star):
             return conf if isinstance(conf, dict) else {}
         except Exception:  # noqa: BLE001 - 配置结构随版本变化，读不到就不管
             return {}
-
-    def _check_astrbot_switches(self) -> None:
-        """不回的前提：工具状态与流式响应都关着（J0）。
-
-        工具状态打开时会多发一条「调用工具」，流式响应打开时已经流出去的
-        片段收不回来，两种情况都会让「这轮什么都不发」不成立。插件只记
-        warning，不改 AstrBot 的配置。
-        """
-        settings = self._astrbot_config().get("provider_settings")
-        settings = settings if isinstance(settings, dict) else {}
-        for key, label in (
-            ("show_tool_use_status", "工具调用状态"),
-            ("streaming_response", "流式响应"),
-        ):
-            if settings.get(key):
-                logger.warning(
-                    LOG_PREFIX
-                    + f"AstrBot 的「{label}」开着：whale_skip_reply 无法保证这轮什么都不发，"
-                    "建议在 AstrBot 配置里关掉。"
-                )
-        platforms = self._astrbot_config().get("platform")
-        if isinstance(platforms, list) and any(
-            isinstance(item, dict) and str(item.get("type")) == "webchat"
-            for item in platforms
-        ):
-            logger.warning(
-                LOG_PREFIX
-                + "检测到 webchat 平台：AstrBot 会直接发送工具状态，"
-                "whale_skip_reply 在那个平台上无法保证这轮完全静默；"
-                "合成唤醒事件也可能因为没有回填队列被丢掉；"
-                "whale_handoff_to_chat 的送达情况由 webchat 适配器决定，插件无法确认。"
-            )
 
     def _check_wake_environment(self) -> None:
         """合成唤醒事件在 AstrBot 里的几个前提，不利时提醒一句。
@@ -580,6 +556,12 @@ class WhaleWakePlugin(Star):
         if self._is_blocked(event):
             event.stop_event()
             return
+        if not event.get_extra(handoffs.EVENT_EXTRA):
+            if getattr(self, "_silent_output", None) is not None:
+                event.set_extra(silent_output.ENABLED, True)
+            contexts = getattr(req, "contexts", None)
+            if isinstance(contexts, list):
+                req.contexts = [entry for entry in contexts if not skip_runtime.is_legacy_entry(entry)]
         current = req.system_prompt or ""
         if prompts.MARKER not in current:
             guidance = prompts.guidance()
@@ -663,6 +645,7 @@ class WhaleWakePlugin(Star):
             # release_after_message 判断（回未读的那一轮不算）
             event.set_extra(WAKE_KIND_EXTRA, wake_round.kind)
             await self.wake_runtime.round_started(wake_round)
+        event.set_extra(skip_runtime.SUPPRESSED, False)
         event.set_extra(skip_runtime.SKIP_BEGIN, skip_runtime.mark_begin(run_context))
 
     @filter.on_agent_done()
@@ -671,29 +654,33 @@ class WhaleWakePlugin(Star):
     ):
         """本轮调用过 whale_skip_reply 时改写历史；同时决定这轮何时放全局锁。"""
         skipped = bool(event.get_extra(skip_runtime.SKIP_FLAG))
-        outcome = None
+        placeholder = (
+            getattr(llm_response, "result_chain", None) is None
+            and skip_runtime.is_placeholder(getattr(llm_response, "completion_text", None))
+        ) or skip_runtime.is_placeholder_chain(getattr(llm_response, "result_chain", None))
+        silent = skipped or (
+            self._is_private_user_event(event)
+            and getattr(llm_response, "role", "") == "assistant"
+            and placeholder
+        )
         try:
-            if skipped:
+            if silent:
+                event.set_extra(skip_runtime.SUPPRESSED, True)
                 begin = event.get_extra(skip_runtime.SKIP_BEGIN)
-                outcome = skip_runtime.apply(run_context, begin)
-                if outcome == skip_runtime.OUTCOME_UNAVAILABLE:
-                    logger.warning(LOG_PREFIX + "没能在历史里补上「这次我选择不回」")
-                # 一个事件可能再次进入 agent，处理完就清掉，别让下一轮误改历史
+                if skip_runtime.apply(run_context, begin) == skip_runtime.OUTCOME_UNAVAILABLE:
+                    logger.warning(LOG_PREFIX + "没能定位不回的会话历史边界")
                 event.set_extra(skip_runtime.SKIP_FLAG, False)
                 event.set_extra(skip_runtime.SKIP_BEGIN, None)
+                if not skipped:
+                    self._record(ACTION_SKIP, event)
         finally:
             self.turn_lock.mark_agent_done()
-            # 不回、模型报错或这轮本来就没有可发的正文：agent 结束就是这轮结束；
-            # 正常回复要等消息发完再放锁（release_after_message）。
             if (
-                skipped
+                silent
                 or getattr(llm_response, "role", "") == "err"
                 or not self._response_has_content(llm_response)
             ):
-                # 同一个响应里已经说出文字（whale_skip_reply 前的文字会先发出去）时，
-                # 这一轮确实发了消息，连发名额留给 after_message_sent 转成计数
-                if not (skipped and outcome == skip_runtime.OUTCOME_KEPT_TEXT):
-                    self._release_scheduled_reservation(event)
+                self._release_scheduled_reservation(event)
                 self.turn_lock.release_current()
 
     @staticmethod
@@ -708,7 +695,7 @@ class WhaleWakePlugin(Star):
 
     @filter.llm_tool(name="whale_skip_reply")
     async def whale_skip_reply(self, event: AstrMessageEvent, reason: str = "") -> str:
-        """结束这轮，不再回复，下一条消息照常处理。调用时别同时说话，已说出的文字仍会发出。
+        """结束这轮并保持静默，下一条消息照常处理。
 
         Args:
             reason(string): 可选，行动记录用的简短原因，不附正文
@@ -719,7 +706,7 @@ class WhaleWakePlugin(Star):
         # J0：这个标记让工具循环在下一个停止检查点结束，不再调用模型
         event.set_extra("agent_stop_requested", True)
         self._record(ACTION_SKIP, event, reason=reason)
-        return "（已记录：这轮不回）"
+        return "已记录"
 
     @filter.llm_tool(name="whale_block_contact")
     async def whale_block_contact(

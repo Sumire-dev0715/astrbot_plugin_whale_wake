@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import logging
+from types import SimpleNamespace
+
+import pytest
 import types
 
 from support import (
     SKIP_REASON_TEXT,
-    FakeContext,
+    FakeRequest,
     FakeEvent,
     StubMessage,
     StubPart,
@@ -37,7 +39,7 @@ def test_whale_skip_reply_sets_stop_flag_and_records_action(tmp_path):
     assert records[0].umo == event.unified_msg_origin
 
 
-def test_skip_rewrites_history_to_marker(tmp_path):
+def test_skip_preserves_only_user_message(tmp_path):
     plugin = make_plugin(tmp_path)
     event = FakeEvent()
     run_context, begin = new_run_context()
@@ -46,17 +48,16 @@ def test_skip_rewrites_history_to_marker(tmp_path):
 
     run(plugin.rewrite_skip_turn(event, run_context, None))
 
-    assert [m.role for m in run_context.messages] == ["system", "user", "assistant"]
-    marker = run_context.messages[-1]
-    assert isinstance(marker.content, list) and len(marker.content) == 1
-    assert message_text(marker) == skip.SKIP_MARKER
+    assert [m.role for m in run_context.messages] == ["system", "user"]
+    assert message_text(run_context.messages[-1]) == "你好"
+    assert event.get_extra(skip.SUPPRESSED) is True
     # 处理完就清标记，下一轮不会误改历史
     assert event.get_extra(skip.SKIP_FLAG) is False
     assert event.get_extra(skip.SKIP_BEGIN) is None
 
 
-def test_skip_keeps_text_that_was_already_sent(tmp_path):
-    """3.13.2：同一响应里先说了话，保留那段文字，不追加标记，也不留脚手架。"""
+def test_skip_discards_draft_text(tmp_path):
+    """同一响应里带了草稿和工具调用，草稿和工具调用都不进历史。"""
     plugin = make_plugin(tmp_path)
     event = FakeEvent()
     run_context, begin = new_run_context(sent_text="我已经说出口了")
@@ -65,8 +66,8 @@ def test_skip_keeps_text_that_was_already_sent(tmp_path):
 
     run(plugin.rewrite_skip_turn(event, run_context, None))
 
-    assert [m.role for m in run_context.messages] == ["system", "user", "assistant"]
-    assert message_text(run_context.messages[-1]) == "我已经说出口了"
+    assert [m.role for m in run_context.messages] == ["system", "user"]
+    assert message_text(run_context.messages[-1]) == "你好"
     texts = "".join(message_text(m) for m in run_context.messages)
     assert skip.SKIP_MARKER not in texts
     assert "Stop output." not in texts
@@ -98,8 +99,8 @@ def test_two_skips_then_third_round_replies(tmp_path):
             run(plugin.rewrite_skip_turn(event, run_context, None))
         histories.append(run_context)
 
-    assert message_text(histories[0].messages[-1]) == skip.SKIP_MARKER
-    assert message_text(histories[1].messages[-1]) == skip.SKIP_MARKER
+    assert message_text(histories[0].messages[-1]) == "你好"
+    assert message_text(histories[1].messages[-1]) == "你好"
     assert message_text(histories[2].messages[-1]) == "这次我在呢"
     assert skip.SKIP_MARKER not in "".join(
         message_text(m) for m in histories[2].messages
@@ -119,7 +120,7 @@ def test_skip_reason_only_goes_to_action_log(tmp_path):
 
     history_text = "".join(message_text(m) for m in run_context.messages)
     assert reason not in history_text
-    assert skip.SKIP_MARKER in history_text
+    assert skip.SKIP_MARKER not in history_text
     assert plugin.store.query_actions()[0].reason == reason
 
 
@@ -180,9 +181,9 @@ def test_skip_finds_anchor_after_context_compression(tmp_path):
     ]
     run(plugin.rewrite_skip_turn(event, run_context, None))
 
-    assert [m.role for m in run_context.messages] == ["system", "user", "assistant"]
+    assert [m.role for m in run_context.messages] == ["system", "user"]
     assert run_context.messages[1] is anchor
-    assert message_text(run_context.messages[-1]) == skip.SKIP_MARKER
+    assert message_text(run_context.messages[-1]) == "这条要回"
 
 
 def test_skip_finds_anchor_by_fingerprint_when_object_replaced(tmp_path):
@@ -207,82 +208,43 @@ def test_skip_finds_anchor_by_fingerprint_when_object_replaced(tmp_path):
     ]
     run(plugin.rewrite_skip_turn(event, run_context, None))
 
-    assert [m.role for m in run_context.messages] == ["system", "user", "assistant"]
-    assert message_text(run_context.messages[-1]) == skip.SKIP_MARKER
+    assert [m.role for m in run_context.messages] == ["system", "user"]
+    assert message_text(run_context.messages[-1]) == "这条要回"
 
 
-def test_skip_does_not_guess_when_anchor_disappeared(tmp_path):
-    """找不到边界就不动历史，免得把旧消息截掉。"""
+def test_skip_restores_current_user_when_compression_replaces_anchor(tmp_path):
     plugin = make_plugin(tmp_path)
     event = FakeEvent()
-    run_context, begin = new_run_context()
+    context, begin = new_run_context()
     event.set_extra(skip.SKIP_BEGIN, begin)
     event.set_extra(skip.SKIP_FLAG, True)
-
-    run_context.messages = [StubMessage("system", "人设")]
-    run(plugin.rewrite_skip_turn(event, run_context, None))
-
-    assert len(run_context.messages) == 1
-    assert skip.SKIP_MARKER not in message_text(run_context.messages[0])
+    context.messages = [StubMessage("system", "压缩替换了原来的消息")]
+    run(plugin.rewrite_skip_turn(event, context, None))
+    assert [m.role for m in context.messages] == ["system", "user"]
+    assert message_text(context.messages[-1]) == "你好"
 
 
-def test_load_warns_when_astrbot_switches_are_on(tmp_path, caplog):
-    """J0：流式响应或工具状态开着时，「这轮什么都不发」不成立。"""
-    plugin = make_plugin(tmp_path)
-    plugin.context = FakeContext(
-        {
-            "provider_settings": {
-                "streaming_response": True,
-                "show_tool_use_status": True,
-            }
-        }
-    )
-    caplog.set_level(logging.WARNING)
-
-    plugin._check_astrbot_switches()
-
-    assert "流式响应" in caplog.text
-    assert "工具调用状态" in caplog.text
-
-
-def test_load_warns_about_webchat_platform(tmp_path, caplog):
-    """webchat 会直接发工具状态，whale_skip_reply 在那个平台保证不了完全静默。"""
-    plugin = make_plugin(tmp_path)
-    plugin.context = FakeContext({"platform": [{"type": "webchat"}]})
-    caplog.set_level(logging.WARNING)
-
-    plugin._check_astrbot_switches()
-
-    assert "webchat" in caplog.text
-
-def test_skip_cleans_abort_scaffold_when_anchor_missing(tmp_path):
-    """锚点被压缩换掉时不乱截，但 AstrBot 的两条打断脚手架和标记要处理好。"""
+@pytest.mark.parametrize("marker", ["（不回）", "（这条我选择不回）", "（这次我选择不回）"])
+def test_model_output_of_standalone_placeholder_is_silent(tmp_path, marker):
     plugin = make_plugin(tmp_path)
     event = FakeEvent()
-    run_context, begin = new_run_context()
+    context, begin = new_run_context(with_tool_scaffold=False)
     event.set_extra(skip.SKIP_BEGIN, begin)
-    event.set_extra(skip.SKIP_FLAG, True)
-    system = run_context.messages[0]
-    tool_calls = run_context.messages[2]
-    tool = run_context.messages[3]
-    # 模拟压缩把当前用户消息也换掉：锚点对象与指纹都不在了
-    run_context.messages = [
-        system,
-        tool_calls,
-        tool,
-        StubMessage("user", [StubPart("Stop output.")]),
-        StubMessage("assistant", [StubPart("Output stopped.")]),
-    ]
+    context.messages.append(StubMessage("assistant", marker))
+    response = SimpleNamespace(role="assistant", completion_text=marker)
+    run(plugin.rewrite_skip_turn(event, context, response))
+    assert event.get_extra(skip.SUPPRESSED)
+    assert [m.role for m in context.messages] == ["system", "user"]
+    assert plugin.store.query_actions()[0].action == "skip"
 
-    run(plugin.rewrite_skip_turn(event, run_context, None))
 
-    assert [m.role for m in run_context.messages] == [
-        "system",
-        "assistant",
-        "tool",
-        "assistant",
+def test_legacy_assistant_placeholders_are_removed_from_model_context(tmp_path):
+    plugin = make_plugin(tmp_path)
+    request = FakeRequest()
+    request.contexts = [
+        {"role": "assistant", "content": [{"type": "text", "text": "（不回）"}]},
+        {"role": "assistant", "content": "是说（不回）吗？"},
+        {"role": "user", "content": "（不回）"},
     ]
-    assert message_text(run_context.messages[-1]) == skip.SKIP_MARKER
-    texts = "".join(message_text(m) for m in run_context.messages)
-    assert "Stop output." not in texts
-    assert "Output stopped." not in texts
+    run(plugin.inject_private_guidance(FakeEvent(), request))
+    assert [entry["role"] for entry in request.contexts] == ["assistant", "user"]

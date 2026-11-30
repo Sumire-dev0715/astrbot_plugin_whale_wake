@@ -896,8 +896,8 @@ def test_stale_proactive_reservation_expires(tmp_path):
     assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 0
 
 
-def test_skip_with_sent_text_keeps_its_reservation(tmp_path):
-    """同一响应里先说了文字再 whale_skip_reply：这一轮确实发了消息，名额不退回。"""
+def test_skip_discards_draft_and_releases_its_reservation(tmp_path):
+    """同一响应里带有草稿和不回工具时，不应发送或占用连发名额。"""
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     _use_clock(plugin, clock)
@@ -915,10 +915,5 @@ def test_skip_with_sent_text_keeps_its_reservation(tmp_path):
 
     run(plugin.rewrite_skip_turn(synthetic, context, None))
 
-    assert message_text(context.messages[-1]) == "先说一句"
-    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 1  # 名额还在
-
-    run(plugin.release_after_message(synthetic))
-
-    assert plugin.store.get_send_streak("Bot-A", umo) == 1
-    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 1
+    assert context.messages[-1].role == "user"
+    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 0
