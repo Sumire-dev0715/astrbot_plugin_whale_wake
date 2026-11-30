@@ -21,6 +21,7 @@ import json
 import sys
 import types
 
+from astrbot.api import FunctionTool
 from astrbot.api.event import MessageChain, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.platform import MessageMember
@@ -99,7 +100,7 @@ class OfflineProvider:
             "contexts": [part.model_dump() for part in contexts],
         })
         if self.later:
-            assert func_tool.names() == ["whale_skip_reply", "whale_handoff_to_chat"]
+            assert {"whale_skip_reply", "whale_handoff_to_chat", "memory_write"} <= set(func_tool.names())
             self.later_calls += 1
             if self.later_calls == 1:
                 parts = self.calls[-1]["contexts"][-1]["content"]
@@ -108,10 +109,10 @@ class OfflineProvider:
                 [note] = data
                 return LLMResponse(
                     role="assistant", completion_text="工具轮草稿不发送",
-                    tools_call_name=["whale_handoff_to_chat", "whale_handoff_to_chat"],
-                    tools_call_args=[{"target": "300", "intent": "错误用法"},
+                    tools_call_name=["memory_write", "whale_handoff_to_chat"],
+                    tools_call_args=[{"content": "来自当前用户的新笔记"},
                                      {"reply_to_handoff": note["reply_to_handoff"], "intent": "延迟反馈"}],
-                    tools_call_ids=["outgoing", "later-reply"],
+                    tools_call_ids=["ordinary-write", "later-reply"],
                 )
             return LLMResponse(role="assistant", completion_text="给目标的正常回复")
         if self.answer and func_tool:
@@ -302,6 +303,23 @@ async def deferred_probe(plugin, context):
         )
         req = built.provider_request
         req.func_tool = llm_tools.get_full_tool_set()
+        # This fixture constructs the plugin directly, bypassing handler binding.
+        handoff_tool = req.func_tool.get_tool(handoff.TOOL_NAME)
+        req.func_tool.add_tool(FunctionTool(
+            name=handoff_tool.name, description=handoff_tool.description,
+            parameters=handoff_tool.parameters, handler=plugin.whale_handoff_to_chat,
+        ))
+        writes = []
+
+        async def memory_write(event, content):
+            writes.append(content)
+            return "已写入当前会话笔记"
+
+        req.func_tool.add_tool(FunctionTool(
+            name="memory_write", description="记录当前用户的笔记",
+            parameters={"type": "object", "properties": {"content": {"type": "string"}}},
+            handler=memory_write,
+        ))
         await plugin.inject_private_guidance(event, req)
         await plugin.inject_deferred_handoffs(event, req)
         await built.reset_coro
@@ -325,9 +343,12 @@ async def deferred_probe(plugin, context):
         async for chain in run_agent(runner, show_tool_use=True, show_tool_call_result=True):
             if chain:
                 await event.send(chain)
-    assert sent == ["给目标的正常回复"]
+    assert writes == ["来自当前用户的新笔记"]
+    assert sent[-1] == "给目标的正常回复"
+    assert all("延迟反馈" not in message and "工具轮草稿" not in message and "whale_handoff_to_chat" not in message for message in sent)
     saved = str(dump_messages_with_checkpoints(runner.run_context.messages))
     assert "延迟反馈" not in saved and "工具轮草稿" not in saved and "reply_to_handoff" not in saved
+    assert "memory_write" in saved and "已写入当前会话笔记" in saved
     _, notes = plugin.store.claim_handoffs("aiocqhttp", SOURCE)
     assert [(n.note, n.is_feedback, n.reply_to_handoff) for n in notes] == [("延迟反馈", True, "")]
     assert not plugin._handoff_tasks

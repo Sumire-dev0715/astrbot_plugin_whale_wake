@@ -46,21 +46,26 @@ def _hide_feedback_steps(runner, event):
     step = runner.step
 
     async def private_step():
-        # AstrBot yields draft text before it yields the tool call for that step.
-        # Drop both together, and let the final tool-free reply run normally.
+        # The runner yields draft text before announcing the step's tool calls.
         responses = []
-        used_tool = False
+        private_ids = set()
         async with aclosing(step()) as output:
             async for response in output:
-                if response.type in ("tool_call", "tool_call_result"):
-                    used_tool = True
-                else:
-                    responses.append(response)
+                data = response.data or {}
+                chain = data.get("chain")
+                parts = getattr(chain, "chain", None)
+                fields = getattr(parts[0], "data", None) if parts else None
+                if isinstance(fields, dict):
+                    if response.type == "tool_call" and handoff.is_reply_call(fields.get("name"), fields.get("args")):
+                        private_ids.add(fields.get("id"))
+                        continue
+                    if response.type == "tool_call_result" and fields.get("id") in private_ids:
+                        continue
+                responses.append(response)
         for response in responses:
-            is_draft = response.type in ("llm_result", "streaming_delta")
-            chain = response.data.get("chain") if is_draft else None
-            if not is_draft or (not used_tool and getattr(chain, "type", None) != "reasoning"):
-                yield response
+            if private_ids and response.type in ("llm_result", "streaming_delta"):
+                continue
+            yield response
 
     runner.step = private_step
     try:

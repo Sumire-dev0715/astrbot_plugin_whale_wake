@@ -185,7 +185,7 @@ async def main():
     real.plugins_name = None
     await plugin.gate_blocked(real)
     real_req = ProviderRequest(prompt="真实用户正文", func_tool=ToolSet(tools=[
-        _tool("whale_handoff_to_chat"), _tool("whale_skip_reply"), _tool("another_tool"),
+        _tool("whale_handoff_to_chat"), _tool("whale_skip_reply"), _tool("memory_write"),
     ]))
     await call_event_hook(real, EventType.OnLLMRequestEvent, real_req)
     assembled = await real_req.assemble_context()
@@ -279,7 +279,7 @@ def test_synthetic_wake_round_reaches_on_llm_request():
     assert payload["guidance"] is True
     # 真实的 ToolSet 上摘掉内置工具，别的工具还在
     assert payload["tools"] == ["whale_skip_reply"]
-    assert payload["deferred_tools"] == ["whale_skip_reply"]
+    assert payload["deferred_tools"] == ["whale_handoff_to_chat", "whale_skip_reply", "memory_write"]
     assert payload["saved"][0]["content"] == [{"type": "text", "text": "真实用户正文"}]
     # 前提锁在镜像源码上：内置工具在 build_main_agent 里加，钩子在 build 之后
     assert payload["strip_order"] == {

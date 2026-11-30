@@ -20,7 +20,6 @@ MAX_FEEDBACK_CHARS = 300
 EVENT_EXTRA = "whale_wake_handoff_review"
 REAL_TURN = "whale_wake_handoff_real_turn"
 DEFERRED_SEEN = "whale_wake_handoff_deferred_seen"
-DEFERRED_ACTIVE = "whale_wake_handoff_deferred_active"
 DEFERRED_CLAIM = "whale_wake_handoff_deferred_claim"
 DEFERRED_SKIP = "whale_wake_handoff_deferred_skip"
 REPLY_IDS = "whale_wake_handoff_reply_ids"
@@ -65,26 +64,47 @@ def reply_tool(callback) -> FunctionTool:
     )
 
 
+def is_reply_call(name, arguments) -> bool:
+    if name != TOOL_NAME:
+        return False
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            return False
+    return isinstance(arguments, dict) and bool(arguments.get("reply_to_handoff"))
+
+
+def _field(value, name):
+    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+
 def discard_reply_tool_history(run_context, begin) -> None:
-    """Drop this round's tool exchanges before AstrBot saves the conversation."""
+    """Keep ordinary tool exchanges and remove only private handoff callbacks."""
     messages = getattr(run_context, "messages", None)
-    if not isinstance(messages, list):
+    if not isinstance(messages, list) or begin is None:
         return
-    # The final assistant reply follows the tool exchange. Keep that reply and
-    # the incoming user message while dropping tool arguments and draft text.
-    current = len(messages)
-    while current and getattr(messages[current - 1], "role", None) != "user":
-        current -= 1
-    if current == 0 and begin is not None:
-        original = {id(message) for message in begin.original}
-    else:
-        original = set()
-    messages[current:] = [
-        message for message in messages[current:]
-        if id(message) in original or (
-            getattr(message, "role", None) != "tool" and not getattr(message, "tool_calls", None)
-        )
-    ]
+    original = {id(message) for message in begin.original}
+    reply_calls = set()
+    retained = []
+    for message in messages:
+        if id(message) not in original and (calls := getattr(message, "tool_calls", None)):
+            ordinary_calls = []
+            for call in calls:
+                function = _field(call, "function")
+                if is_reply_call(_field(function, "name"), _field(function, "arguments")):
+                    reply_calls.add(_field(call, "id"))
+                else:
+                    ordinary_calls.append(call)
+            if len(ordinary_calls) != len(calls):
+                if not ordinary_calls:
+                    continue
+                message.tool_calls = ordinary_calls
+                message.content = None
+        elif getattr(message, "role", None) == "tool" and getattr(message, "tool_call_id", None) in reply_calls:
+            continue
+        retained.append(message)
+    messages[:] = retained
 
 
 def _unique_fields(pairs):

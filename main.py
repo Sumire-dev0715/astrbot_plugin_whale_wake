@@ -617,14 +617,11 @@ class WhaleWakePlugin(Star):
         event.set_extra(handoffs.DEFERRED_SEEN, True)
         if not notes:
             return
-        event.set_extra(handoffs.DEFERRED_ACTIVE, True)
         event.set_extra(handoffs.DEFERRED_CLAIM, token)
         if task := asyncio.current_task():
             # A later request hook can stop the pipeline before on_agent_done.
             task.add_done_callback(lambda _: self._finish_deferred_claim(event, token, processed=False))
         tool_set = getattr(req, "func_tool", None)
-        skip_tool = tool_set.get_tool("whale_skip_reply") if tool_set is not None else None
-        tools = [skip_tool] if skip_tool is not None else []
         # The output guard is necessary even on adapters which always show tool calls.
         reply_ids = frozenset()
         if (
@@ -635,7 +632,6 @@ class WhaleWakePlugin(Star):
             reply_ids = frozenset(note.reply_to_handoff for note in notes if note.reply_to_handoff)
         if reply_ids:
             event.set_extra(handoffs.REPLY_IDS, reply_ids)
-            tools.append(handoffs.reply_tool(self._restricted_handoff_reply))
         payload = []
         for note in notes:
             item = {"handoff_feedback" if note.is_feedback else "handoff_intent": note.note}
@@ -649,8 +645,6 @@ class WhaleWakePlugin(Star):
         )
         guidance = prompts.deferred_guidance(allow_feedback=bool(reply_ids))
         req.system_prompt = f"{req.system_prompt or ''}\n\n{guidance}"
-        # With cross-chat data in scope, only these local operations are allowed.
-        req.func_tool = ToolSet(tools=tools) if tools else None
 
     @filter.on_agent_done(priority=sys.maxsize)
     async def settle_deferred_handoffs(self, event: AstrMessageEvent, run_context, llm_response: LLMResponse):
@@ -973,7 +967,7 @@ class WhaleWakePlugin(Star):
             if target or reason or mode != "now" or reply_to_source is not False:
                 return "回执仅填写 reply_to_handoff 与 intent。"
             return await self._answer_handoff(event, reply_to_handoff, intent)
-        if event.get_extra(handoffs.EVENT_EXTRA) or event.get_extra(handoffs.DEFERRED_ACTIVE):
+        if event.get_extra(handoffs.EVENT_EXTRA):
             return "处理交接的回合不能再发起交接。"
         if mode not in ("now", "later") or not isinstance(reply_to_source, bool):
             return "mode 只能填 now 或 later；reply_to_source 填 true 或 false。"
@@ -1038,8 +1032,7 @@ class WhaleWakePlugin(Star):
     async def _restricted_handoff_reply(
         self, event: AstrMessageEvent, reply_to_handoff: str = "", intent: str = "",
     ) -> str:
-        # Bind the advertised operation to the same registered tool without
-        # accepting any of the new-handoff arguments in these rounds.
+        """Expose only the reply operation during detached evaluations."""
         if not reply_to_handoff:
             return "没有可用的交接回执。"
         return await self.whale_handoff_to_chat(event, intent=intent, reply_to_handoff=reply_to_handoff)

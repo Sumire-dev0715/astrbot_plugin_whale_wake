@@ -636,6 +636,7 @@ def test_now_runs_and_can_send_without_toggling_sleep(tmp_path, review_calls):
 
 def test_later_survives_restart_and_only_reaches_next_real_target_request(tmp_path, review_calls):
     plugin, manager, context = _plugin(tmp_path)
+    _chat(manager, "123")
     _chat(manager, "200")
     plugin.store.bump_send_streak(PLATFORM, _umo("200"))
     plugin.store.bump_send_streak(PLATFORM, _umo("200"))
@@ -666,7 +667,7 @@ def test_later_survives_restart_and_only_reaches_next_real_target_request(tmp_pa
         assert "目标人格" in req.system_prompt and intent not in req.system_prompt
         assert not _notes(await _target_request(plugin, target, gate=False))
         assert not _notes(await _target_request(plugin, _event("200")))
-        assert "不能再发起" in await plugin.whale_handoff_to_chat(target, "123", "转发")
+        assert "已交接" in await plugin.whale_handoff_to_chat(target, "123", "新的来意", mode="later")
         await plugin.settle_deferred_handoffs(
             target, None, SimpleNamespace(role="assistant", completion_text="处理完了"),
         )
@@ -924,9 +925,10 @@ def test_later_reply_binds_both_endpoints_and_survives_restart(tmp_path, monkeyp
     ))
     plugin = make_plugin(tmp_path, context=context)
     plugin._silent_output = object()
-    tools = astrbot_stub.ToolSet(tools=[SimpleNamespace(name=name) for name in (
-        handoffs.TOOL_NAME, "whale_skip_reply", "send_message_to_user", "other_tool",
-    )])
+    tools = astrbot_stub.ToolSet(tools=[
+        SimpleNamespace(name=handoffs.TOOL_NAME, handler=plugin.whale_handoff_to_chat),
+        *(SimpleNamespace(name=name) for name in ("whale_skip_reply", "send_message_to_user", "memory_write")),
+    ])
     disabled = set()
 
     async def session_allows_model(umo):
@@ -937,7 +939,7 @@ def test_later_reply_binds_both_endpoints_and_survives_restart(tmp_path, monkeyp
     async def scenario():
         event = _event("200")
         req = await _target_request(plugin, event, tools=tools)
-        assert [tool.name for tool in req.func_tool.tools] == ["whale_skip_reply", handoffs.TOOL_NAME]
+        assert [tool.name for tool in req.func_tool.tools] == [handoffs.TOOL_NAME, "whale_skip_reply", "memory_write"]
         [reply_id] = event.get_extra(handoffs.REPLY_IDS)
         [part] = _notes(req)
         assert reply_id in part["text"] and _umo("123") not in part["text"]
@@ -956,15 +958,15 @@ def test_later_reply_binds_both_endpoints_and_survives_restart(tmp_path, monkeyp
             assert "没有可用" in await reply(event)
             disabled.clear()
         assert not _notes(await _target_request(plugin, _event()))
-        assert "反馈已留" in await req.func_tool.get_tool(handoffs.TOOL_NAME).handler(event, reply_id, "反馈")
+        assert "反馈已留" in await req.func_tool.get_tool(handoffs.TOOL_NAME).handler(event, reply_to_handoff=reply_id, intent="反馈")
         assert "没有可用" in await reply(event)
-        assert "不能再发起" in await plugin.whale_handoff_to_chat(event, "300", "转交")
+        assert "没和这个人私聊过" in await plugin.whale_handoff_to_chat(event, "300", "转交")
         source = _event()
         source_req = await _target_request(plugin, source, tools=tools)
         [feedback] = _notes(source_req)
         assert feedback["_no_save"] and '"handoff_feedback": "反馈"' in feedback["text"]
         assert "reply_to_handoff" not in feedback["text"]
-        assert [tool.name for tool in source_req.func_tool.tools] == ["whale_skip_reply"]
+        assert [tool.name for tool in source_req.func_tool.tools] == [handoffs.TOOL_NAME, "whale_skip_reply", "memory_write"]
         await plugin.settle_deferred_handoffs(source, None, SimpleNamespace(role="assistant", completion_text="收到"))
         assert not _notes(await _target_request(plugin, _event()))
 
