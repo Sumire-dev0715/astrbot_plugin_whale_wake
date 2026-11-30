@@ -123,7 +123,7 @@ def collect_sizes(*, plugin_cls=None) -> dict:
     prompts = astrbot_stub.import_core("prompts")
 
     guidance = len(prompts.guidance())
-    review_guidance = len(prompts.review_guidance())
+    review_guidance = len(prompts.review_guidance(allow_feedback=True))
     recent = len(worst_case_recent())
     tools = _tool_docs(plugin_cls)
     tool_total = sum(sum(item.values()) for item in tools.values())

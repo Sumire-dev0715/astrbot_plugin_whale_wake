@@ -93,7 +93,10 @@ class OfflineProvider:
             "without_tools": func_tool is None or not func_tool.tools,
             "contexts": [part.model_dump() for part in contexts],
         })
-        raw = json.dumps({"decision": self.decision, "message": REPLY}, ensure_ascii=False)
+        raw = json.dumps({
+            "decision": self.decision, "message": REPLY if self.decision == "send" else "",
+            "reason": "目标模型的决定原因",
+        }, ensure_ascii=False)
         return LLMResponse(role="assistant", completion_text=raw, result_chain=MessageChain(chain=[Plain(text=raw)]))
 
 

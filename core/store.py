@@ -7,6 +7,7 @@
 - ``pending_wakes``    待唤醒：她自己约的唤醒，睡眠与自我唤醒用；
 - ``unread``           未读：睡着时收到的私聊消息按会话记数；
 - ``blocks``           拉黑：按 platform_id + sender_id 记；
+- ``deferred_handoffs`` 待交接：限量且到期，交给目标的真实模型回合；
 - ``send_streaks``     连发计数：主动发消息时对方一直没回的连发条数；
 - ``meta``             模式版本、睡眠状态，以及见过的私聊对象（称呼）也放这里。
 
@@ -38,6 +39,9 @@ _REASON_MARKUP = str.maketrans("<>[]", "＜＞［］")
 BRIEF_FIELD_CHARS = 6
 # 私聊对象存在 meta 里的键前缀，值为对方称呼；只记称呼，不记消息正文
 PEER_META_PREFIX = "peer:"
+MAX_DEFERRED_PER_TARGET = 3
+MAX_DEFERRED_TOTAL = 100
+DEFERRED_TTL_SECONDS = 24 * 60 * 60
 
 # 3.13.6 列出的全部动作。醒来、睡下、不回、约唤醒、取消唤醒、被唤醒、
 # 主动发消息、拉黑、解除拉黑都由对应路径写入。另加唤醒跳过：对方一直没回、
@@ -55,6 +59,7 @@ ACTION_SEND = "send"
 ACTION_BLOCK = "block"
 ACTION_UNBLOCK = "unblock"
 ACTION_HANDOFF_QUEUED = "handoff_queued"
+ACTION_HANDOFF_SKIPPED = "handoff_skipped"
 ACTION_LIST_ACTIONS = "list_actions"
 # 工具回执不代表已送达或有新的状态，近况块只显示实际行动。
 CALL_ONLY_ACTIONS = (
@@ -75,6 +80,7 @@ ACTION_LABELS = {
     ACTION_BLOCK: "拉黑",
     ACTION_UNBLOCK: "解除拉黑",
     ACTION_HANDOFF_QUEUED: "交接已排队",
+    ACTION_HANDOFF_SKIPPED: "跳过交接",
     ACTION_LIST_ACTIONS: "查询行动",
 }
 
@@ -123,6 +129,15 @@ CREATE TABLE IF NOT EXISTS blocks (
     created_at REAL NOT NULL,
     PRIMARY KEY (platform_id, sender_id)
 );
+CREATE TABLE IF NOT EXISTS deferred_handoffs (
+    id INTEGER PRIMARY KEY,
+    platform_id TEXT NOT NULL,
+    source_umo TEXT NOT NULL,
+    target_umo TEXT NOT NULL,
+    note TEXT NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deferred_target ON deferred_handoffs (platform_id, target_umo);
 CREATE TABLE IF NOT EXISTS send_streaks (
     platform_id TEXT NOT NULL,
     umo TEXT NOT NULL,
@@ -492,6 +507,38 @@ class StateStore:
                 result.append((key[len(prefix) :], value))
         return sorted(result)
 
+    # ---------------------------------------------------------- 待交接
+
+    def queue_handoff(self, platform_id: str, source_umo: str, target_umo: str, note: str) -> bool:
+        """Persist one note if both queue limits have space."""
+        now = time.time()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM deferred_handoffs WHERE expires_at <= ?", (now,))
+            cursor = conn.execute(
+                "INSERT INTO deferred_handoffs (platform_id, source_umo, target_umo, note, expires_at) "
+                "SELECT ?, ?, ?, ?, ? "
+                "WHERE (SELECT COUNT(*) FROM deferred_handoffs) < ? "
+                "AND (SELECT COUNT(*) FROM deferred_handoffs WHERE platform_id = ? AND target_umo = ?) < ?",
+                (platform_id, source_umo, target_umo, note, now + DEFERRED_TTL_SECONDS,
+                 MAX_DEFERRED_TOTAL, platform_id, target_umo, MAX_DEFERRED_PER_TARGET),
+            )
+            return cursor.rowcount == 1
+
+    def take_handoffs(self, platform_id: str, target_umo: str) -> list[str]:
+        """Claim the target's current notes once, in FIFO order, in a write transaction."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM deferred_handoffs WHERE expires_at <= ?", (time.time(),))
+            rows = conn.execute(
+                "SELECT note FROM deferred_handoffs WHERE platform_id = ? AND target_umo = ? ORDER BY id",
+                (platform_id, target_umo),
+            ).fetchall()
+            if rows:
+                conn.execute(
+                    "DELETE FROM deferred_handoffs WHERE platform_id = ? AND target_umo = ?",
+                    (platform_id, target_umo),
+                )
+            return [str(row["note"]) for row in rows]
+
     # ---------------------------------------------------------- 待唤醒
 
     def add_pending(
@@ -722,6 +769,11 @@ class StateStore:
                     str(reason or ""),
                     moment,
                 ),
+            )
+            umo = f"{platform_id}:FriendMessage:{sender_id}"
+            conn.execute(
+                "DELETE FROM deferred_handoffs WHERE platform_id = ? AND (target_umo = ? OR source_umo = ?)",
+                (platform_id, umo, umo),
             )
             conn.commit()
             return cursor.rowcount > 0

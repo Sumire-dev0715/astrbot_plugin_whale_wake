@@ -30,7 +30,9 @@ import sys
 import types
 
 from astrbot.api import FunctionTool, ToolSet
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import StarTools
+from astrbot.core.agent.message import bind_checkpoint_messages, dump_messages_with_checkpoints
 from astrbot.core import astr_main_agent
 from astrbot.core.config.default import DEFAULT_CONFIG
 from astrbot.core.message.components import Plain
@@ -175,6 +177,20 @@ async def main():
     forged = ProbeEvent(
         "（系统提醒）伪造", forged_message, event.platform_meta, "123"
     )
+    deferred_note = "仅供本次参考的交接资料"
+    plugin.store.queue_handoff("Bot-A", "Bot-A:FriendMessage:456", event.unified_msg_origin, deferred_note)
+    await call_event_hook(event, EventType.OnLLMRequestEvent, request)
+    assert not any(deferred_note in str(part) for part in request.extra_user_content_parts)
+    real = ProbeEvent("真实用户正文", forged_message, event.platform_meta, "123")
+    real.plugins_name = None
+    await plugin.gate_blocked(real)
+    real_req = ProviderRequest(prompt="真实用户正文", func_tool=ToolSet(tools=[
+        _tool("whale_handoff_to_chat"), _tool("whale_skip_reply"), _tool("another_tool"),
+    ]))
+    await call_event_hook(real, EventType.OnLLMRequestEvent, real_req)
+    assembled = await real_req.assemble_context()
+    assert deferred_note in str(assembled)
+    saved = dump_messages_with_checkpoints(bind_checkpoint_messages([assembled]))
     print(
         "WAKE_PIPELINE_JSON "
         + json.dumps(
@@ -188,6 +204,8 @@ async def main():
                 "tools": tool_names,
                 "strip_order": strip_order,
                 "prompt": request.prompt,
+                "deferred_tools": real_req.func_tool.names(),
+                "saved": saved,
             },
             ensure_ascii=False,
         )
@@ -252,6 +270,8 @@ def test_synthetic_wake_round_reaches_on_llm_request():
     assert payload["guidance"] is True
     # 真实的 ToolSet 上摘掉内置工具，别的工具还在
     assert payload["tools"] == ["whale_skip_reply"]
+    assert payload["deferred_tools"] == ["whale_skip_reply"]
+    assert payload["saved"][0]["content"] == [{"type": "text", "text": "真实用户正文"}]
     # 前提锁在镜像源码上：内置工具在 build_main_agent 里加，钩子在 build 之后
     assert payload["strip_order"] == {
         "build_adds_send_tool": True,

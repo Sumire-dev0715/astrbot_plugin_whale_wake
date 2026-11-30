@@ -37,7 +37,7 @@ def test_collect_sizes_has_required_fields():
     assert sizes["within_limit"] is True
     assert sizes["total"] <= 1200
     assert sizes["limit"] == 1200
-    assert sizes["review_guidance"] == len(prompts.review_guidance()) > 0
+    assert sizes["review_guidance"] == len(prompts.review_guidance(allow_feedback=True)) > 0
     assert sizes["review_guidance"] <= sizes["review_limit"] == 400
     assert sizes["review_within_limit"] is True
 

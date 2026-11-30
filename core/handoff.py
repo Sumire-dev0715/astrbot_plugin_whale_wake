@@ -15,7 +15,11 @@ from . import prompts
 
 MAX_NOTE_CHARS = 500
 MAX_REPLY_CHARS = 2000
+MAX_FEEDBACK_CHARS = 300
 EVENT_EXTRA = "whale_wake_handoff_review"
+REAL_TURN = "whale_wake_handoff_real_turn"
+DEFERRED_SEEN = "whale_wake_handoff_deferred_seen"
+DEFERRED_ACTIVE = "whale_wake_handoff_deferred_active"
 MEMORY_READY = "whale_wake_handoff_memory_ready"
 MEMORY_PLUGIN = "astrbot_plugin_memory_pod"
 LEGACY_MEMORY_PLUGIN = "astrbot_plugin_memory_beyond"
@@ -29,36 +33,55 @@ class Handoff:
     sender_id: str
     peer_name: str
     intent: str
+    allow_feedback: bool = False
 
 
-def accepted_reply(response) -> str:
-    """Only a complete, explicitly approved plain-text decision can be published."""
-    if getattr(response, "role", None) != "assistant":
-        return ""
-    if getattr(response, "tools_call_name", None):
-        return ""
+@dataclass(frozen=True, slots=True)
+class Decision:
+    message: str
+    reason: str
+    feedback: str = ""
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate decision field")
+    return fields
+
+
+def accepted_decision(response, *, allow_feedback: bool = False) -> Decision | None:
+    """Accept only an explicit plain-text decision with bounded fields."""
+    if getattr(response, "role", None) != "assistant" or getattr(response, "tools_call_name", None):
+        return None
     chain = getattr(response, "result_chain", None)
     if chain is not None:
         parts = getattr(chain, "chain", chain)
-        if not isinstance(parts, (list, tuple)) or any(
-            not isinstance(part, Plain) for part in parts
-        ):
-            return ""
+        if not isinstance(parts, (list, tuple)) or any(not isinstance(part, Plain) for part in parts):
+            return None
     raw = getattr(response, "completion_text", None)
-    if not isinstance(raw, str) or len(raw) > MAX_REPLY_CHARS * 6 + 128:
-        return ""
+    if not isinstance(raw, str) or len(raw) > (MAX_REPLY_CHARS + MAX_FEEDBACK_CHARS + 200) * 12 + 128:
+        return None
     try:
-        decision = json.loads(raw)
+        fields = json.loads(raw, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
-        return ""
-    if not isinstance(decision, dict) or set(decision) != {"decision", "message"}:
-        return ""
-    text = decision["message"]
-    if decision["decision"] != "send" or not isinstance(text, str):
-        return ""
-    text = text.strip()
-    return text if 0 < len(text) <= MAX_REPLY_CHARS else ""
-
+        return None
+    if not isinstance(fields, dict) or set(fields) not in (
+        {"decision", "message", "reason"}, {"decision", "message", "reason", "feedback"},
+    ):
+        return None
+    message, reason, feedback = fields["message"], fields["reason"], fields.get("feedback", "")
+    if not all(isinstance(field, str) for field in (message, reason, feedback)):
+        return None
+    message, reason, feedback = message.strip(), reason.strip(), feedback.strip()
+    if not reason or len(reason) > 200 or len(message) > MAX_REPLY_CHARS:
+        return None
+    if len(feedback) > MAX_FEEDBACK_CHARS or (feedback and not allow_feedback):
+        return None
+    choice = fields["decision"]
+    if (choice == "send" and message) or (choice == "skip" and not message):
+        return Decision(message, reason, feedback)
+    return None
 
 
 def allowed_by_config(config, target_umo: str) -> bool:
@@ -69,7 +92,7 @@ def allowed_by_config(config, target_umo: str) -> bool:
     return not settings.get("enable_id_white_list") or not allowlist or target_umo in allowlist
 
 
-async def review(context, handoff: Handoff, self_id: str) -> tuple[str, str]:
+async def review(context, handoff: Handoff, self_id: str) -> tuple[Decision | None, str]:
     # These framework services are isolated here so a runtime API change cannot
     # affect ordinary chat, scheduled wake-ups, or plugin loading.
     from astrbot.core.astr_agent_hooks import EmptyAgentHooks
@@ -84,7 +107,7 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[str, str]:
 
     adapter = context.get_platform_inst(handoff.platform_id)
     if adapter is None or adapter.meta().id != handoff.platform_id:
-        return "", ""
+        return None, ""
     placeholder = "鲸醒主动联系评估"
     abm = await StarTools.create_message(
         type=MessageType.FRIEND_MESSAGE.value,
@@ -96,7 +119,7 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[str, str]:
     )
     event = adapter.create_event(abm)
     if event.unified_msg_origin != handoff.target_umo:
-        return "", ""
+        return None, ""
     event.set_extra(EVENT_EXTRA, True)
     event.set_extra("enable_streaming", False)
     event.set_extra("enable_reasoning", False)
@@ -116,7 +139,7 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[str, str]:
     conf = context.get_config(umo=handoff.target_umo)
     settings = conf.get("provider_settings", {})
     if not allowed_by_config(conf, handoff.target_umo) or not await SessionServiceManager.should_process_llm_request(event):
-        return "", ""
+        return None, ""
     plugins = conf.get("plugin_set", ["*"])
     event.plugins_name = [
         star.name for star in context.get_all_stars()
@@ -149,12 +172,12 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[str, str]:
             event=event, plugin_context=context, config=cfg, apply_reset=False
         )
         if built is None or built.reset_coro is None:
-            return "", ""
+            return None, ""
         req = built.provider_request
         try:
             api_base = built.provider.provider_config.get("api_base") or ""
             if any(host in api_base for host in decoded_blocked):
-                return "", ""
+                return None, ""
             req.func_tool = None
             # The target memory hook uses the intent as a retrieval query.
             req.prompt = handoff.intent
@@ -164,10 +187,11 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[str, str]:
             if task is not None and task.cancelling():
                 raise asyncio.CancelledError
             if stopped or (memory_expected and not event.get_extra(MEMORY_READY)):
-                return "", ""
+                return None, ""
             req.func_tool = None
             req.prompt = json.dumps({"handoff_intent": handoff.intent}, ensure_ascii=False)
-            req.system_prompt = f"{req.system_prompt}\n\n{prompts.review_guidance()}"
+            guidance = prompts.review_guidance(allow_feedback=handoff.allow_feedback)
+            req.system_prompt = f"{req.system_prompt}\n\n{guidance}"
             await built.reset_coro
         finally:
             built.reset_coro.close()
@@ -181,5 +205,6 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[str, str]:
             async for _ in steps:
                 pass
         if not runner.done() or runner.was_aborted():
-            return "", ""
-        return accepted_reply(runner.get_final_llm_resp()), event.get_platform_name()
+            return None, ""
+        decision = accepted_decision(runner.get_final_llm_resp(), allow_feedback=handoff.allow_feedback)
+        return decision, event.get_platform_name()

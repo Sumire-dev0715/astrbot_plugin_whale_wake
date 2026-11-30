@@ -299,6 +299,7 @@ EXPECTED = [
 EXPECTED_HOOKS = [
     "admin_wake",
     "gate_blocked",
+    "inject_deferred_handoffs",
     "inject_private_guidance",
     "queue_private_turn",
     "release_after_message",
@@ -373,7 +374,10 @@ def test_astrbot_loads_plugin_and_registers_eight_tools():
     properties = parameters["whale_handoff_to_chat"]["properties"]
     assert {name: spec["type"] for name, spec in properties.items()} == {
         "target": "string", "intent": "string", "reason": "string",
+        "mode": "string", "reply_to_source": "boolean",
     }
+    assert "mode" not in parameters["whale_handoff_to_chat"].get("required", [])
+    assert "reply_to_source" not in parameters["whale_handoff_to_chat"].get("required", [])
     assert "ASCII 数字 0–9" in properties["target"]["description"]
     assert payload["loaded"] is True
     assert payload["hooks"] == EXPECTED_HOOKS
