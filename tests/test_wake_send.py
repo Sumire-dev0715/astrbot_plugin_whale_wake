@@ -1039,3 +1039,20 @@ def test_legacy_deferred_queue_migrates_and_stale_claim_cannot_ack_retry(tmp_pat
     assert notes == [store.DeferredHandoff("旧资料")]
     db.settle_handoffs(final, processed=True)
     assert db.claim_handoffs(PLATFORM, target) == ("", [])
+
+
+def test_initialize_purges_old_actions_without_blocking_startup(tmp_path):
+    plugin, _, _ = _plugin(tmp_path)
+    plugin.config = {"action_keep_days": 30}
+    plugin.store.record_action(
+        store.ACTION_WAKE, platform_id=PLATFORM, ts=time.time() - 40 * 24 * 60 * 60,
+    )
+    plugin.store.record_action(store.ACTION_SKIP, platform_id=PLATFORM)
+
+    async def load():
+        await plugin.initialize()
+        assert plugin._purge_task is not None
+        await plugin._purge_task
+
+    run(load())
+    assert [record.action for record in plugin.store.query_actions()] == [store.ACTION_SKIP]

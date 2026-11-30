@@ -1,8 +1,8 @@
-"""用 AstrBot 4.29.4 的真实加载路径验证插件能实例化、注册 8 个工具。
+"""用 AstrBot 4.29.4 的真实加载路径验证插件能实例化、注册 9 个工具。
 
 仓库测试里的 ``__astrbot_llm_tool__`` 只是桩上的类属性；这里在
 ``--network none`` 的临时容器里导入插件并实例化，读取 AstrBot 自己的
-``provider.register.llm_tools``，确认注册的正好是 8 个鲸醒工具，并且
+``provider.register.llm_tools``，确认注册的正好是 9 个鲸醒工具，并且
 加载完成时打了「[whale_wake] 已加载」。环境里没有 docker 或镜像时跳过。
 """
 
@@ -331,6 +331,7 @@ EXPECTED = [
     "whale_cancel_wakeup",
     "whale_handoff_to_chat",
     "whale_list_actions",
+    "whale_read_thread",
     "whale_schedule_wakeup",
     "whale_skip_reply",
     "whale_start_sleep",
@@ -352,6 +353,7 @@ EXPECTED_HOOKS = [
     "whale_cancel_wakeup",
     "whale_handoff_to_chat",
     "whale_list_actions",
+    "whale_read_thread",
     "whale_schedule_wakeup",
     "whale_skip_reply",
     "whale_start_sleep",
@@ -377,7 +379,7 @@ def _docker_ready() -> bool:
 @pytest.mark.skipif(
     not _docker_ready(), reason="需要 docker 与 astrbot:4.29.4-dev 镜像"
 )
-def test_astrbot_loads_plugin_and_registers_eight_tools():
+def test_astrbot_loads_plugin_and_registers_nine_tools():
     completed = subprocess.run(
         [
             "docker",
@@ -407,7 +409,12 @@ def test_astrbot_loads_plugin_and_registers_eight_tools():
     payload = json.loads(lines[-1][len("LOAD_JSON ") :])
     assert payload["tools"] == EXPECTED
     parameters = payload["tool_parameters"]
+    assert parameters["whale_read_thread"]["properties"] == {
+        "thread_id": {"type": "string", "description": "递话线程 ID"},
+    }
     for name in EXPECTED:
+        if name == "whale_read_thread":
+            continue
         assert parameters[name]["properties"]["reason"]["type"] == "string"
         assert "reason" not in parameters[name].get("required", [])
     sleep_schema = parameters["whale_start_sleep"]

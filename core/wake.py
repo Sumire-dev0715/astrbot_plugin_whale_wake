@@ -128,6 +128,8 @@ class WakeRound:
     kind: str = ROUND_UNREAD
     unread_through_id: int | None = None
     manual_reminder: tuple[str, str] | None = None
+    # 递话线程的下一轮带线程 ID，请求钩子据此注入完整记录
+    thread_id: str = ""
 
 
 # deliver 返回是否真的投进了事件队列；失败时未读保留，待唤醒往后挪再试

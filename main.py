@@ -84,6 +84,7 @@ from .core.store import (
     format_action_brief,
     format_action_reason,
     parse_time,
+    read_action_keep_days,
     read_max_handoff_turns,
     read_thread_reply_delay_seconds,
 )
@@ -109,6 +110,10 @@ WAKE_MESSAGE_PREFIX = "whale-wake:"
 # 合成唤醒在 on_agent_begin 时把类型记在事件上，发完消息据此决定是否记连发
 WAKE_KIND_EXTRA = "_whale_wake_round_kind"
 WAKE_RESERVATION_EXTRA = "_whale_wake_reservation"
+# 递话线程的下一轮在事件上记线程 ID，注入钩子据此附上完整记录
+THREAD_WAKE_EXTRA = "_whale_wake_thread_id"
+# whale_read_thread 一次最多返回最近这么多条（PLAN 3.14.1）
+MAX_THREAD_READ = 20
 # 内置的主动消息工具：WebUI 关不掉，由 on_llm_request 从这一轮的工具集里摘掉
 BUILTIN_SEND_TOOL = "send_message_to_user"
 # 门卫要比 AstrBot 内置的空 mention 处理器（maxsize - 1）更早
@@ -204,10 +209,37 @@ class WhaleWakePlugin(Star):
         self._handoff_tasks: set[asyncio.Task] = set()
         self._handoff_closed = False
         self._bot_logins: dict[str, tuple[str, object, float, str]] = {}
+        self._purge_task: asyncio.Task | None = None
+
+    async def initialize(self):
+        """插件被激活后异步清一次过期行动记录，不阻塞启动（PLAN 3.14.2）。"""
+        if self._purge_task is not None and not self._purge_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._purge_task = loop.create_task(self._purge_old_actions())
+
+    async def _purge_old_actions(self) -> None:
+        try:
+            removed = await self.store.purge_old_actions(
+                read_action_keep_days(self.config)
+            )
+        except Exception:  # noqa: BLE001 - 清理失败不影响插件加载
+            logger.warning(LOG_PREFIX + "清理过期行动记录失败")
+            return
+        if removed:
+            logger.info(LOG_PREFIX + f"已清理 {removed} 条过期行动记录")
 
     async def terminate(self):
         """卸载/重载时收掉定时任务、摘掉管理页路由、强制放掉旧锁。"""
         self._handoff_closed = True
+        purge_task = self._purge_task
+        self._purge_task = None
+        if purge_task is not None and not purge_task.done():
+            purge_task.cancel()
+            await asyncio.gather(purge_task, return_exceptions=True)
         tasks = tuple(self._handoff_tasks)
         for task in tasks:
             task.cancel()
@@ -369,6 +401,8 @@ class WhaleWakePlugin(Star):
             if wake_round is not None and wake_round.kind == ROUND_SCHEDULED:
                 # The streaming response stage skips delivery bookkeeping.
                 event.set_extra("enable_streaming", False)
+            if wake_round is not None and wake_round.kind == ROUND_THREAD:
+                event.set_extra(THREAD_WAKE_EXTRA, wake_round.thread_id)
             self._track_sleep_turn(event)
             return
         if self._is_admin(event) and self._is_wake_command(event):
@@ -566,7 +600,8 @@ class WhaleWakePlugin(Star):
         不受影响。群聊除摘工具外保持原样。
 
         近况块和召回块放在同一个位置：本轮用户消息的 ``_no_save`` 附加内容，
-        不进历史、不被压缩（PLAN 3.13.4 的近况、3.13.6 的行动记录）。
+        不进历史、不被压缩（PLAN 3.13.4 的近况、3.13.6 的行动记录）。递话
+        线程的下一轮再附一份线程完整记录，同样不存历史（PLAN 3.14.1）。
         """
         self._strip_builtin_send_tool(req)
         if not self._is_private_user_event(event):
@@ -590,6 +625,11 @@ class WhaleWakePlugin(Star):
         recent = self._recent_block(event)
         if recent:
             self._attach_temp_part(req, recent, prompts.RECENT_MARKER)
+        thread_id = event.get_extra(THREAD_WAKE_EXTRA)
+        if thread_id:
+            history = self._thread_history_block(event.get_platform_id(), thread_id)
+            if history:
+                self._attach_temp_part(req, history, prompts.THREAD_MARKER)
 
     @filter.on_llm_request(priority=-sys.maxsize)
     async def inject_deferred_handoffs(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
@@ -886,7 +926,7 @@ class WhaleWakePlugin(Star):
     async def whale_block_contact(
         self, event: AstrMessageEvent, target: str = "", reason: str = ""
     ) -> str:
-        """拉黑后忽略该人的私聊和指令。可用 whale_unblock_contact 解除。
+        """拉黑后忽略其私聊和指令，可解封。
 
         Args:
             target(string): QQ 号或当前私聊人名，默认当前人
@@ -1096,10 +1136,8 @@ class WhaleWakePlugin(Star):
                 first = messages[0]
                 if first.source_umo != source_umo or first.target_umo != target_umo:
                     return "没有这个递话线程。"
-                if self.store.count_thread_turns(thread_id, platform_id=platform_id) >= (
-                    read_max_handoff_turns(self.config)
-                ):
-                    return "这条递话线程已经到轮次上限。"
+                if rejected := self._thread_turn_limit(platform_id, thread_id):
+                    return rejected
                 return thread_id, max(message.turn for message in messages) + 1
             if self.store.count_thread_messages() >= MAX_THREAD_MESSAGES:
                 return "递话线程太多，暂时不能新建。"
@@ -1107,6 +1145,14 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + "读取递话线程失败")
             return "递话线程暂时读不出来，等会儿再试。"
         return uuid.uuid4().hex, 1
+
+    def _thread_turn_limit(self, platform_id: str, thread_id: str) -> str:
+        """线程到轮次上限时返回带轮次数的说明，否则空串。"""
+        limit = read_max_handoff_turns(self.config)
+        count = self.store.count_thread_turns(thread_id, platform_id=platform_id)
+        if count < limit:
+            return ""
+        return f"这条递话线程已经到轮次上限（{count}/{limit} 条）。"
 
     async def _restricted_handoff_reply(
         self, event: AstrMessageEvent, reply_to_handoff: str = "", intent: str = "",
@@ -1144,10 +1190,8 @@ class WhaleWakePlugin(Star):
                 or not first.source_umo.startswith(prefix)
             ):
                 return unavailable
-            if self.store.count_thread_turns(thread_id, platform_id=platform_id) >= (
-                read_max_handoff_turns(self.config)
-            ):
-                return "这条递话线程已经到轮次上限。"
+            if rejected := self._thread_turn_limit(platform_id, thread_id):
+                return rejected
             if (
                 self._handoff_closed or event.is_stopped() or handoffs.cancellation_requested()
                 or event.get_extra("agent_stop_requested") or event.get_extra(skip_runtime.SKIP_FLAG)
@@ -1197,6 +1241,37 @@ class WhaleWakePlugin(Star):
         except Exception:  # noqa: BLE001 - do not disclose endpoints or feedback in logs
             logger.warning(LOG_PREFIX + "写入待交接反馈失败")
         return unavailable
+
+    @filter.llm_tool(name="whale_read_thread")
+    async def whale_read_thread(self, event: AstrMessageEvent, thread_id: str = "") -> str:
+        """查回递话线程最近记录，上下文压缩后用。
+
+        Args:
+            thread_id(string): 递话线程 ID
+        """
+        if not self._is_private_user_event(event):
+            return OUT_OF_SCOPE
+        thread_id = thread_id.strip() if isinstance(thread_id, str) else ""
+        if not thread_id:
+            return "请填写递话线程 ID。"
+        try:
+            messages = self.store.read_thread_messages(
+                thread_id, platform_id=event.get_platform_id()
+            )
+        except Exception:  # noqa: BLE001 - 读不出来时给模型一条可重试的回执
+            logger.warning(LOG_PREFIX + "读取递话线程失败")
+            return "递话线程暂时读不出来，等会儿再试。"
+        umo = event.unified_msg_origin
+        if not messages or umo not in (messages[0].source_umo, messages[0].target_umo):
+            return "没有这个递话线程。"
+        shown = messages[-MAX_THREAD_READ:]
+        lines = [
+            f"{index}. {'我 → 对方' if message.source_umo == umo else '对方 → 我'}："
+            f"{' '.join(message.content.split())}"
+            for index, message in enumerate(shown, 1)
+        ]
+        head = f"递话线程 {thread_id}（共 {len(messages)} 条，显示最近 {len(shown)} 条）："
+        return "\n".join([head, *lines])
 
     def _handoff_endpoint_allowed(self, platform_id: str, umo: str, sender_id: str) -> bool:
         config = self.context.get_config(umo=umo)
@@ -1295,14 +1370,22 @@ class WhaleWakePlugin(Star):
         """B 评估时附上的线程历史块；读不出来就不注入。"""
         if not handoff.thread_id:
             return ""
+        return self._thread_history_block(
+            handoff.platform_id, handoff.thread_id, initiator_umo=handoff.source_umo
+        )
+
+    def _thread_history_block(
+        self, platform_id: str, thread_id: str, *, initiator_umo: str = ""
+    ) -> str:
+        """按线程 ID 读回完整记录块；读不出来就不注入。"""
         try:
             messages = self.store.read_thread_messages(
-                handoff.thread_id, platform_id=handoff.platform_id
+                thread_id, platform_id=platform_id
             )
-        except Exception:  # noqa: BLE001 - 线程读不出来不影响这一轮评估
+        except Exception:  # noqa: BLE001 - 线程读不出来不影响这一轮
             logger.warning(LOG_PREFIX + "读取递话线程失败")
             return ""
-        return prompts.thread_history_block(messages, initiator_umo=handoff.source_umo)
+        return prompts.thread_history_block(messages, initiator_umo=initiator_umo)
 
     def _thread_reply(self, handoff: handoffs.Handoff) -> tuple[str, int]:
         """本轮 B 写进线程的最后一条回传与它的轮次；没有回传时内容为空串。"""
@@ -1361,6 +1444,7 @@ class WhaleWakePlugin(Star):
             peer_name=self._peer_name(handoff.platform_id, source_id),
             text=handoffs.thread_wake_text(handoff, reply, turn),
             kind=ROUND_THREAD,
+            thread_id=handoff.thread_id,
         )
         self.wake_runtime.reserve_proactive(
             handoff.platform_id, handoff.source_umo, token=wake_round
@@ -1456,7 +1540,7 @@ class WhaleWakePlugin(Star):
         limit: int = DEFAULT_LOG_LIMIT,
         reason: str = "",
     ) -> str:
-        """查当前机器人的行动记录，略过查询本身。
+        """查行动记录，略过查询本身。
 
         Args:
             start(string): 起始时间，如 2026-11-27 10:00，默认不限
@@ -1557,7 +1641,7 @@ class WhaleWakePlugin(Star):
         reason: str = "",
     ) -> str:
         """在原会话发起唤醒并告诉你 note，可定时或在区间内随机醒。
-        用返回的编号调用 whale_cancel_wakeup 取消。
+        用编号调用 whale_cancel_wakeup 取消。
 
         Args:
             at(string): 时间点，如 2026-11-28 08:00

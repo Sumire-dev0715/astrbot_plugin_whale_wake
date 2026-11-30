@@ -162,15 +162,33 @@ def test_max_handoff_turns_and_global_cap_are_enforced(tmp_path, monkeypatch, sl
     assert "已交接" in run(_handoff_and_drain(
         plugin, event, "200", "二", wait_for_reply=True, thread_id=thread_id,
     ))
-    assert "轮次上限" in run(plugin.whale_handoff_to_chat(
+    rejected = run(plugin.whale_handoff_to_chat(
         event, "200", "三", wait_for_reply=True, thread_id=thread_id,
     ))
+    assert "轮次上限" in rejected
+    assert "2/2" in rejected
 
     with monkeypatch.context() as patch:
         patch.setattr(main, "MAX_THREAD_MESSAGES", 0)
         assert "线程太多" in run(plugin.whale_handoff_to_chat(
             event, "200", "新线程", wait_for_reply=True,
         ))
+
+
+def test_new_thread_is_rejected_at_the_global_message_cap(tmp_path):
+    plugin, manager, _ = _plugin(tmp_path)
+    _chat(manager, "200")
+    for turn in range(1, 501):
+        plugin.store.write_thread_message(
+            f"thread-{turn}", PLATFORM, _umo("123"), _umo("200"), 1, "来意",
+        )
+    assert plugin.store.count_thread_messages() == 500
+
+    result = run(plugin.whale_handoff_to_chat(
+        _event(), "200", "新线程", wait_for_reply=True,
+    ))
+    assert "线程太多" in result
+    assert plugin.store.count_thread_messages() == 500
 
 
 def test_target_reply_is_written_to_the_thread_and_wakes_the_source(tmp_path, monkeypatch, sleeps):
@@ -261,6 +279,64 @@ def test_thread_wake_enters_the_pipeline_without_being_saved(tmp_path, monkeypat
     [reminder] = request.contexts
     assert reminder["_no_save"] is True
     assert reminder["content"][0]["text"] == synthetic.message_str
+
+
+def test_thread_wake_injects_the_thread_history(tmp_path, monkeypatch, sleeps):
+    plugin, manager, _ = _plugin(tmp_path)
+    _chat(manager, "200")
+    plugin.store.write_thread_message(
+        "thread-11", PLATFORM, _umo("123"), _umo("200"), 1, "A 的来意",
+    )
+    plugin.store.write_thread_message(
+        "thread-11", PLATFORM, _umo("200"), _umo("123"), 2, "B 的回话",
+    )
+    handoff = _handoff(wait_for_reply=True, thread_id="thread-11", turn=1)
+
+    async def review(context, handoff, self_id, **kwargs):
+        return None, ""
+
+    monkeypatch.setattr(handoffs, "review", review)
+    run(plugin._review_handoff(handoff, ""))
+
+    synthetic = wake_event(star_tools.committed_events[0])
+    run(plugin.gate_blocked(synthetic))
+    # 线程 ID 记在事件上，注入钩子据此读回完整记录。
+    assert synthetic.get_extra(main.THREAD_WAKE_EXTRA) == "thread-11"
+    request = FakeRequest("测试人格")
+    run(plugin.inject_private_guidance(synthetic, request))
+    blocks = [
+        part["text"]
+        for part in request.extra_user_content_parts
+        if part["_no_save"] and part["text"].startswith(prompts.THREAD_MARKER)
+    ]
+    [block] = blocks
+    assert "发起方 → 对方：A 的来意" in block
+    assert "对方 → 发起方：B 的回话" in block
+
+
+def test_read_thread_returns_recent_twenty_with_directions(tmp_path):
+    plugin, _, _ = _plugin(tmp_path)
+    for turn in range(1, 26):
+        source = _umo("123") if turn % 2 else _umo("200")
+        target = _umo("200") if turn % 2 else _umo("123")
+        plugin.store.write_thread_message(
+            "thread-20", PLATFORM, source, target, turn, f"第{turn}条",
+        )
+
+    result = run(plugin.whale_read_thread(_event(), "thread-20"))
+    lines = result.splitlines()
+    assert lines[0] == "递话线程 thread-20（共 25 条，显示最近 20 条）："
+    assert len(lines) == 21
+    assert lines[1] == "1. 对方 → 我：第6条"
+    assert lines[-1] == "20. 我 → 对方：第25条"
+    assert "第5条" not in result
+
+    # 对方视角的方向相反；非线程参与方和不存在/为空的线程都读不到。
+    seen_by_target = run(plugin.whale_read_thread(_event("200"), "thread-20"))
+    assert "1. 我 → 对方：第6条" in seen_by_target
+    assert run(plugin.whale_read_thread(_event("300"), "thread-20")) == "没有这个递话线程。"
+    assert "请填写" in run(plugin.whale_read_thread(_event(), ""))
+    assert run(plugin.whale_read_thread(_event(), "missing")) == "没有这个递话线程。"
 
 
 def test_thread_round_counts_toward_the_source_send_streak(tmp_path, monkeypatch, sleeps):
@@ -395,6 +471,7 @@ def test_target_reply_is_refused_at_the_turn_limit(tmp_path, monkeypatch, sleeps
     run(plugin._review_handoff(handoff, ""))
 
     assert "轮次上限" in result["reply"]
+    assert "1/1" in result["reply"]
     assert [item.turn for item in plugin.store.read_thread_messages("thread-9")] == [1]
 
 

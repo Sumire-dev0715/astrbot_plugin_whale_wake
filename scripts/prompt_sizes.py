@@ -3,8 +3,9 @@
 统计模型每轮实际看到的固定文本：
 
 - ``core/prompts.py`` 的鲸醒说明；
-- 每个 LLM 工具的名字、AstrBot 实际发送的完整 description（短描述与长
-  描述），以及参数说明（口径同 AstrBot 4.29.4 的 ``register_llm_tool``）；
+- 插件注册的全部 LLM 工具（含没有 reason 的只读工具）的名字、AstrBot
+  实际发送的完整 description（短描述与长描述），以及参数说明（口径同
+  AstrBot 4.29.4 的 ``register_llm_tool``）；
 - 近况块的最坏情况：5 条行动都取可显示 QQ 的最长动作名及完整 QQ 的上限，
   状态取「睡着，挂着 99+ 个唤醒，有待处理的睡眠申请」。实际块不会比它更长。
 

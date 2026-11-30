@@ -21,6 +21,7 @@ def test_collect_sizes_has_required_fields():
         "whale_block_contact",
         "whale_unblock_contact",
         "whale_handoff_to_chat",
+        "whale_read_thread",
         "whale_list_actions",
         "whale_start_sleep",
         "whale_schedule_wakeup",
@@ -55,13 +56,36 @@ def test_collect_sizes_has_required_fields():
         assert len(guidance) + tool_size <= sizes["review_limit"]
 
 
-def test_prompt_budget_includes_optional_reason_for_all_tools():
-    for name in prompt_sizes.collect_sizes()["tools"]:
+def test_prompt_budget_includes_optional_reason_for_all_action_tools():
+    tools = prompt_sizes.collect_sizes()["tools"]
+    # 只读的 whale_read_thread 没有 reason，但它的说明也要计入预算。
+    assert tools["whale_read_thread"] == {
+        "name": len("whale_read_thread"),
+        "description": len("查回递话线程最近记录，上下文压缩后用。"),
+        "parameters": len("递话线程 ID"),
+    }
+    for name in (
+        "whale_skip_reply",
+        "whale_block_contact",
+        "whale_unblock_contact",
+        "whale_handoff_to_chat",
+        "whale_list_actions",
+        "whale_start_sleep",
+        "whale_schedule_wakeup",
+        "whale_cancel_wakeup",
+    ):
         method = getattr(PluginClass, name)
         assert inspect.signature(method).parameters["reason"].default == ""
         schema = prompt_sizes.tool_schema(method)["function"]["parameters"]
         assert schema["properties"]["reason"]["type"] == "string"
         assert schema["properties"]["reason"]["description"]
+    read_schema = prompt_sizes.tool_schema(PluginClass.whale_read_thread)["function"]
+    assert read_schema["parameters"] == {
+        "type": "object",
+        "properties": {
+            "thread_id": {"type": "string", "description": "递话线程 ID"},
+        },
+    }
 
 
 def test_recent_block_worst_case_is_really_the_upper_bound():
