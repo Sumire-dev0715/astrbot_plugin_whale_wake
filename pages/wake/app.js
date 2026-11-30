@@ -1,106 +1,54 @@
-/* 鲸醒管理页：睡眠状态、黑名单/解封、待唤醒/取消、行动记录筛选。
- *
- * 页面由 AstrBot WebUI 的「插件页面」放在沙箱 iframe 里加载：接口经桥接对象
- * （window.AstrBotPluginView，旧名 AstrBotPluginPage）调用，深浅主题由桥接
- * 写在 <html data-theme> 上。全部用原生 DOM 构建，用户内容只当文字放进页面。
+/* 鲸醒管理页。AstrBot 在沙箱 iframe 内提供接口桥接和主题。
+ * 所有用户内容均作为纯文本放入 DOM。
  */
 (function () {
   "use strict";
 
   var bridge = window.AstrBotPluginView || window.AstrBotPluginPage || null;
-
   var state = {
     loading: false,
-    error: "",
+    filtering: false,
+    mutating: false,
     overview: null,
-    actions: [],
+    overviewError: "",
+    actions: null,
+    actionError: "",
     labels: {},
     filters: { start: "", end: "", action: "", limit: "20" },
     confirm: null
   };
 
-  // ------------------------------------------------------------ DOM
-
   function h(tag, attrs, children) {
     var element = document.createElement(tag);
-    var key;
-    var value;
-    attrs = attrs || {};
-    for (key in attrs) {
-      if (!Object.prototype.hasOwnProperty.call(attrs, key)) {
-        continue;
-      }
-      value = attrs[key];
+    Object.keys(attrs || {}).forEach(function (key) {
+      var value = attrs[key];
       if (value === null || value === undefined || value === false) {
-        continue;
+        return;
       }
       if (key === "class") {
-        element.className = String(value);
-      } else if (key === "text") {
-        element.textContent = String(value);
-      } else if (key === "onclick") {
-        element.addEventListener("click", value);
-      } else if (key === "oninput") {
-        element.addEventListener("input", value);
-      } else if (key === "onchange") {
-        element.addEventListener("change", value);
+        element.className = value;
+      } else if (["onclick", "oninput", "onchange", "onsubmit", "onkeydown"].includes(key)) {
+        element.addEventListener(key.slice(2), value);
       } else {
         element.setAttribute(key, String(value));
       }
-    }
+    });
     (children || []).forEach(function (child) {
-      if (child === null || child === undefined || child === false) {
-        return;
+      if (child !== null && child !== undefined && child !== false) {
+        element.append(child.nodeType ? child : document.createTextNode(String(child)));
       }
-      element.append(child.nodeType ? child : document.createTextNode(String(child)));
     });
     return element;
   }
 
-  function replace(node, child) {
-    while (node.firstChild) {
-      node.removeChild(node.firstChild);
-    }
-    node.append(child);
+  function icon(name) {
+    return h("span", { class: "icon icon-" + name, "aria-hidden": "true" });
   }
 
-  function td(text, className) {
-    return h("td", { class: className || "" }, [text]);
-  }
-
-  function table(headers, rows, emptyText) {
-    var bodyRows = rows.length
-      ? rows
-      : [h("tr", {}, [h("td", { class: "empty", colspan: String(headers.length) }, [emptyText])])];
-    return h("div", { class: "table-wrap" }, [
-      h("table", {}, [
-        h("thead", {}, [h("tr", {}, headers.map(function (item) {
-          return h("th", {}, [item]);
-        }))]),
-        h("tbody", {}, bodyRows)
-      ])
-    ]);
-  }
-
-  // ------------------------------------------------------------ 接口
-
-  function cleanParams(params) {
-    var out = {};
-    Object.keys(params || {}).forEach(function (key) {
-      var value = params[key];
-      if (value !== undefined && value !== null) {
-        out[key] = String(value);
-      }
-    });
-    return out;
-  }
-
-  function apiGet(endpoint, params) {
-    return bridge.apiGet(endpoint, cleanParams(params));
-  }
-
-  function apiPost(endpoint, body) {
-    return bridge.apiPost(endpoint, body || {});
+  function time(value, className) {
+    return value
+      ? h("time", { class: className, datetime: value.replace(" ", "T") }, [value])
+      : "—";
   }
 
   function errorText(err) {
@@ -108,351 +56,383 @@
   }
 
   function toast(message, kind) {
-    var box = document.getElementById("toasts");
-    if (!box) {
-      return;
-    }
     var item = h("div", { class: "toast " + (kind || "ok") }, [message]);
-    box.append(item);
-    window.setTimeout(function () {
-      if (item.parentNode) {
-        item.parentNode.removeChild(item);
-      }
-    }, 3200);
+    document.getElementById("toasts").append(item);
+    window.setTimeout(function () { item.remove(); }, 3200);
   }
 
-  // ------------------------------------------------------------ 加载
+  function apiGet(endpoint, params) {
+    return bridge.apiGet(endpoint, params || {});
+  }
+
+  function apiPost(endpoint, body) {
+    return bridge.apiPost(endpoint, body);
+  }
 
   async function loadOverview() {
-    var data = await apiGet("overview");
-    state.overview = data || {};
-    if (data && data.actionLabels) {
-      state.labels = data.actionLabels;
+    state.overviewError = "";
+    try {
+      var data = await apiGet("overview");
+      state.overview = data || null;
+      if (data && data.actionLabels) {
+        state.labels = data.actionLabels;
+      }
+    } catch (err) {
+      state.overviewError = errorText(err);
     }
   }
 
   async function loadActions() {
-    var data = await apiGet("actions", state.filters);
-    state.actions = (data && data.records) || [];
-    if (data && data.labels) {
-      state.labels = data.labels;
+    state.actionError = "";
+    try {
+      var data = await apiGet("actions", Object.assign({}, state.filters));
+      state.actions = (data && data.records) || [];
+      if (data && data.labels) {
+        state.labels = data.labels;
+      }
+    } catch (err) {
+      state.actionError = errorText(err);
     }
   }
 
   async function reload() {
     state.loading = true;
-    state.error = "";
+    state.overviewError = "";
+    state.actionError = "";
     render();
-    try {
-      await Promise.all([loadOverview(), loadActions()]);
-    } catch (err) {
-      state.error = errorText(err);
-    }
+    await Promise.all([loadOverview(), loadActions()]);
     state.loading = false;
     render();
   }
 
-  // ------------------------------------------------------------ 操作
+  function busy() {
+    return state.loading || state.filtering || state.mutating;
+  }
 
-  function requestUnblock(block) {
-    state.confirm = {
-      kind: "unblock",
-      platformId: block.platformId,
-      senderId: block.senderId,
-      label: block.peerName || block.senderId
-    };
+  async function applyFilters(event) {
+    event.preventDefault();
+    if (busy()) {
+      return;
+    }
+    state.filtering = true;
+    state.actionError = "";
+    render();
+    await loadActions();
+    state.filtering = false;
     render();
   }
 
-  async function doUnblock() {
-    var target = state.confirm;
-    if (!target) {
+  async function confirmOperation(operation) {
+    if (busy()) {
       return;
     }
-    state.confirm = null;
+    state.mutating = true;
+    render();
     try {
-      await apiPost("unblock", {
-        platformId: target.platformId,
-        senderId: target.senderId
-      });
-      toast("已解除 " + target.label + " 的拉黑");
+      if (operation.kind === "unblock") {
+        await apiPost("unblock", { platformId: operation.platformId, senderId: operation.senderId });
+        toast("已解除 " + operation.label + " 的拉黑");
+      } else {
+        await apiPost("wake/cancel", { id: operation.id });
+        toast("已取消编号 " + operation.id + " 的唤醒");
+      }
+      state.confirm = null;
       await reload();
     } catch (err) {
       toast(errorText(err), "error");
+    } finally {
+      state.mutating = false;
       render();
     }
   }
 
-  function requestCancel(pending) {
-    state.confirm = {
-      kind: "cancel",
-      id: pending.id,
-      label: pending.peerName || pending.umo
-    };
-    render();
-  }
-
-  async function doCancel() {
-    var target = state.confirm;
-    if (!target) {
-      return;
-    }
-    state.confirm = null;
-    try {
-      await apiPost("wake/cancel", { id: target.id });
-      toast("已取消编号 " + target.id + " 的唤醒");
-      await reload();
-    } catch (err) {
-      toast(errorText(err), "error");
-      render();
-    }
-  }
-
-  function cancelConfirm() {
-    state.confirm = null;
-    render();
-  }
-
-  // ------------------------------------------------------------ 渲染
-
-  function render() {
+  function render(focusKey) {
     var root = document.getElementById("app");
-    if (!root) {
-      return;
-    }
-    var children = [renderHeader()];
-    if (state.error) {
-      children.push(h("div", { class: "notice error" }, [state.error]));
-    }
-    children.push(renderStatus());
-    children.push(renderBlocks());
-    children.push(renderPending());
-    children.push(renderActions());
-    replace(root, h("div", { class: "shell" }, children));
+    var previous = document.activeElement;
+    var previousKey = previous && previous.getAttribute("data-focus");
+    var fallback = previous && previous.getAttribute("data-focus-fallback");
+    var selection = previous && previous.tagName === "INPUT" ? [previous.selectionStart, previous.selectionEnd] : null;
+
+    root.replaceChildren(h("main", { class: "shell" }, [
+      renderHeader(),
+      state.overviewError && h("div", { class: "notice", role: "alert" }, [state.overviewError]),
+      renderOverview(),
+      h("div", { class: "management" }, [renderPending(), renderBlocks()]),
+      renderActions()
+    ]));
     root.removeAttribute("aria-busy");
+
+    var targets = Array.from(root.querySelectorAll("[data-focus]"));
+    var target = targets.find(function (element) {
+      return element.getAttribute("data-focus") === (focusKey || previousKey);
+    }) || (fallback && document.getElementById(fallback));
+    if (target) {
+      target.focus({ preventScroll: true });
+      if (selection && target.tagName === "INPUT") {
+        target.setSelectionRange(selection[0], selection[1]);
+      }
+    }
   }
 
   function renderHeader() {
+    var serverTime = state.overview && state.overview.serverTime;
     return h("header", { class: "topbar" }, [
       h("div", { class: "brand" }, [
-        h("h1", { class: "brand-title" }, ["鲸醒管理"]),
-        h("p", { class: "brand-sub" }, ["私聊门卫、睡眠、唤醒与主动消息"])
+        h("h1", {}, ["鲸醒管理"]),
+        serverTime && h("p", { class: "server-time" }, ["服务器时间 ", time(serverTime)])
       ]),
       h("button", {
-        type: "button",
-        class: "btn",
-        disabled: state.loading,
-        onclick: function () { reload(); }
-      }, [state.loading ? "刷新中…" : "刷新"])
+        type: "button", class: "btn", "aria-disabled": busy() ? "true" : null,
+        "data-focus": "refresh", onclick: function () { if (!busy()) { reload(); } }
+      }, [icon("refresh"), state.loading ? "刷新中…" : "刷新"])
     ]);
   }
 
-  function renderStatus() {
-    var overview = state.overview || {};
-    var sleeping = Boolean(overview.sleeping);
-    var status = sleeping ? "睡着" : "醒着";
-    if (sleeping && overview.sleepUntil) {
-      status += "（睡到 " + overview.sleepUntil + "）";
-    } else if (sleeping) {
-      status += "（等叫醒）";
-    }
-    return h("section", { class: "card" }, [
-      h("h2", {}, ["当前状态"]),
-      h("p", { class: "status-line" }, [
-        h("span", { class: "dot " + (sleeping ? "sleep" : "awake"), "aria-hidden": "true" }),
-        status,
-        " · 挂着 " + String(overview.pendingCount || 0) + " 个唤醒",
-        " · 黑名单 " + String(overview.blockedCount || 0) + " 人"
+  function renderOverview() {
+    var overview = state.overview;
+    // The overview API returns pending wakes in due-time order.
+    var next = overview && (overview.pending || [])[0];
+    var sleeping = overview && overview.sleeping;
+    var status = overview ? (sleeping ? "睡着" : "醒着") : (state.loading ? "加载中…" : "状态未知");
+    var tone = overview ? (sleeping ? "amber" : "mint") : "neutral";
+    var sleepDetail = sleeping && (overview.sleepUntil
+      ? ["睡眠结束 ", time(overview.sleepUntil)]
+      : ["等待唤醒"]);
+    return h("section", { class: "overview", "aria-labelledby": "overview-heading", "aria-busy": String(state.loading) }, [
+      h("div", { class: "overview-state" }, [
+        h("h2", { id: "overview-heading" }, ["当前状态"]),
+        h("p", { class: "state-value" }, [h("span", { class: "state-dot " + tone, "aria-hidden": "true" }), status]),
+        sleepDetail && h("p", { class: "state-detail" }, sleepDetail)
+      ]),
+      h("dl", { class: "metrics" }, [
+        h("div", { class: "metric next-wake" }, [
+          h("dt", {}, ["下次唤醒"]),
+          h("dd", { class: "next-value" }, [next ? time(next.dueAt) : (overview ? "暂无安排" : "—")]),
+          next && h("dd", { class: "next-peer" }, [next.peerName || next.umo])
+        ]),
+        h("div", { class: "metric" }, [
+          h("dt", {}, ["待唤醒"]),
+          h("dd", { class: "metric-value" }, [overview ? overview.pendingCount : "—"])
+        ]),
+        h("div", { class: "metric" }, [
+          h("dt", {}, ["已拉黑"]),
+          h("dd", { class: "metric-value" }, [overview ? overview.blockedCount : "—"])
+        ])
       ])
     ]);
   }
 
-  function confirmButtons(label) {
-    return h("span", { class: "confirm" }, [
-      label,
-      h("button", {
-        type: "button",
-        class: "btn btn-danger btn-sm",
+  function panelHeading(id, title, kind, count, hint) {
+    return h("header", { class: "panel-heading" }, [
+      h("div", { class: "panel-title" }, [
+        h("span", { class: "panel-icon " + kind, "aria-hidden": "true" }, [icon(kind)]),
+        h("h2", { id: id, tabindex: "-1", "data-focus": id }, [title])
+      ]),
+      count !== null && h("span", { class: "count " + kind }, [count, " 条"]),
+      hint && h("p", { class: "hint" }, [hint])
+    ]);
+  }
+
+  function emptyState(kind, text) {
+    return h("div", { class: "empty-state", role: "status" }, [
+      h("span", { class: "empty-icon", "aria-hidden": "true" }, [icon(kind)]),
+      h("p", {}, [text])
+    ]);
+  }
+
+  function field(label, content, className) {
+    return h("div", { class: className }, [h("dt", {}, [label]), h("dd", {}, [content])]);
+  }
+
+  function recordSummary(dateLabel, date, name, badge) {
+    return h("div", { class: "record-top" }, [
+      h("p", { class: "record-date" }, [h("span", { class: "visually-hidden" }, [dateLabel, " "]), time(date)]),
+      h("h3", {}, [name]),
+      badge
+    ]);
+  }
+
+  function recordControl(operation, fallback) {
+    var key = JSON.stringify([operation.kind, operation.id, operation.platformId, operation.senderId]);
+    var cancel = operation.kind === "cancel";
+    var label = cancel ? "取消" : "解封";
+    var confirming = state.confirm === key;
+    if (!confirming) {
+      return h("button", {
+        type: "button", class: "btn btn-small", "data-focus": key, "data-focus-fallback": fallback,
+        "aria-label": cancel ? "取消唤醒 " + operation.id : "解封 " + operation.label,
+        "aria-disabled": state.mutating ? "true" : null,
         onclick: function () {
-          if (state.confirm && state.confirm.kind === "unblock") {
-            doUnblock();
-          } else {
-            doCancel();
+          if (!state.mutating) {
+            state.confirm = key;
+            render(key + ":back");
           }
         }
-      }, ["确定"]),
-      h("button", { type: "button", class: "btn btn-sm", onclick: cancelConfirm }, ["取消"])
+      }, [label]);
+    }
+    function dismiss() {
+      if (!state.mutating) {
+        state.confirm = null;
+        render(key);
+      }
+    }
+    return h("div", {
+      class: "confirm", role: "group", "aria-labelledby": "confirmation-label",
+      onkeydown: function (event) { if (event.key === "Escape") { dismiss(); } }
+    }, [
+      h("span", { id: "confirmation-label" }, [cancel ? "确认取消唤醒？" : "确认解封？解封后消息会照常处理。"]),
+      h("div", { class: "confirm-buttons" }, [
+        h("button", {
+          type: "button", class: "btn btn-small", "data-focus": key + ":back", "data-focus-fallback": fallback,
+          "aria-disabled": state.mutating ? "true" : null, onclick: dismiss
+        }, ["返回"]),
+        h("button", {
+          type: "button", class: "btn btn-small btn-danger", "data-focus": key + ":confirm", "data-focus-fallback": fallback,
+          "aria-disabled": busy() ? "true" : null,
+          onclick: function () { confirmOperation(operation); }
+        }, [state.mutating ? "处理中…" : "确定"])
+      ])
+    ]);
+  }
+
+  function recordList(items, kind, renderItem, emptyText) {
+    if (!state.overview) {
+      return emptyState(kind, state.loading ? "加载中…" : "暂时无法读取数据。");
+    }
+    return items.length
+      ? h("ul", { class: "record-list", role: "list" }, items.map(renderItem))
+      : emptyState(kind, emptyText);
+  }
+
+  function renderPending() {
+    var overview = state.overview;
+    var id = "pending-heading";
+    var items = (overview && overview.pending) || [];
+    return h("section", { class: "panel", "aria-labelledby": id, "aria-busy": String(state.loading) }, [
+      panelHeading(id, "待唤醒", "schedule", overview ? overview.pendingCount : null),
+      recordList(items, "schedule", function (item) {
+        var name = item.peerName || item.umo || "—";
+        var isWindow = item.kind === "window";
+        return h("li", { class: "record" }, [
+          recordSummary("到点时间", item.dueAt, name,
+            h("span", { class: "badge " + (isWindow ? "amber" : "mint") }, [isWindow ? "区间" : "定时"])),
+          h("dl", { class: "record-fields" }, [
+            field("完成次数", item.repeatDone + " / " + item.repeatTotal),
+            field("平台", item.platformId || "—"),
+            field("编号", String(item.id)),
+            isWindow && field("区间结束", item.windowEnd ? time(item.windowEnd) : "不定时"),
+            item.note && field("备注", item.note, "record-detail")
+          ]),
+          recordControl({ kind: "cancel", id: item.id, label: name }, id)
+        ]);
+      }, "没有待唤醒任务。")
     ]);
   }
 
   function renderBlocks() {
-    var overview = state.overview || {};
-    var blocks = overview.blocked || [];
-    var rows = blocks.map(function (block) {
-      var confirming =
-        state.confirm &&
-        state.confirm.kind === "unblock" &&
-        state.confirm.platformId === block.platformId &&
-        state.confirm.senderId === block.senderId;
-      return h("tr", {}, [
-        td(block.platformId),
-        td(block.senderId),
-        td(block.peerName || "—"),
-        td(block.reason || "—"),
-        td(block.createdAt),
-        h("td", { class: "actions" }, [
-          confirming
-            ? confirmButtons("确认解封？")
-            : h("button", {
-                type: "button",
-                class: "btn btn-sm",
-                onclick: function () { requestUnblock(block); }
-              }, ["解封"])
-        ])
-      ]);
-    });
-    return h("section", { class: "card" }, [
-      h("h2", {}, ["拉黑名单"]),
-      h("p", { class: "hint" }, ["解封是逃生口：聊天里没有对应指令，解除后对方的消息会照常处理。"]),
-      table(["平台", "QQ", "称呼", "原因", "拉黑时间", "操作"], rows, "黑名单是空的。")
+    var overview = state.overview;
+    var id = "blocked-heading";
+    var items = (overview && overview.blocked) || [];
+    return h("section", { class: "panel", "aria-labelledby": id, "aria-busy": String(state.loading) }, [
+      panelHeading(id, "拉黑名单", "blocked", overview ? overview.blockedCount : null),
+      recordList(items, "blocked", function (block) {
+        var name = block.peerName || block.senderId || "—";
+        return h("li", { class: "record" }, [
+          recordSummary("拉黑时间", block.createdAt, name),
+          h("dl", { class: "record-fields" }, [
+            field("QQ", block.senderId || "—"),
+            field("平台", block.platformId || "—"),
+            block.reason && field("原因", block.reason, "record-detail")
+          ]),
+          recordControl({ kind: "unblock", platformId: block.platformId, senderId: block.senderId, label: name }, id)
+        ]);
+      }, "黑名单是空的。")
     ]);
   }
 
-  function renderPending() {
-    var overview = state.overview || {};
-    var pending = overview.pending || [];
-    var rows = pending.map(function (item) {
-      var confirming =
-        state.confirm && state.confirm.kind === "cancel" && state.confirm.id === item.id;
-      var repeat = String(item.repeatDone) + "/" + String(item.repeatTotal);
-      var windowText = item.windowEnd ? "区间到 " + item.windowEnd : "不定时";
-      return h("tr", {}, [
-        td(String(item.id)),
-        td(item.platformId),
-        td(item.peerName || item.umo),
-        td(item.kind === "window" ? windowText : "定时"),
-        td(item.dueAt),
-        td(repeat),
-        td(item.note || "—"),
-        h("td", { class: "actions" }, [
-          confirming
-            ? confirmButtons("确认取消？")
-            : h("button", {
-                type: "button",
-                class: "btn btn-sm",
-                onclick: function () { requestCancel(item); }
-              }, ["取消"])
-        ])
-      ]);
-    });
-    return h("section", { class: "card" }, [
-      h("h2", {}, ["待唤醒"]),
-      table(
-        ["编号", "平台", "对方/会话", "类型", "到点", "次数", "备注", "操作"],
-        rows,
-        "没有挂着的唤醒。"
-      )
+  function dateFilter(key, label) {
+    return h("label", {}, [
+      label,
+      h("input", {
+        type: "text", name: key, value: state.filters[key], placeholder: "YYYY-MM-DD", "data-focus": key,
+        oninput: function (event) { state.filters[key] = event.target.value; }
+      })
     ]);
   }
 
-  function actionOptions() {
-    var options = [h("option", { value: "" }, ["全部动作"])];
-    Object.keys(state.labels).forEach(function (key) {
-      options.push(
-        h("option", { value: key, selected: state.filters.action === key }, [state.labels[key]])
-      );
-    });
-    return options;
+  function selectFilter(key, label, values) {
+    return h("label", {}, [
+      label,
+      h("select", {
+        name: key, "data-focus": key,
+        onchange: function (event) { state.filters[key] = event.target.value; }
+      }, values.map(function (value) {
+        return h("option", { value: value[0], selected: state.filters[key] === value[0] }, [value[1]]);
+      }))
+    ]);
   }
 
   function renderFilters() {
-    return h("div", { class: "filters" }, [
-      h("label", {}, [
-        "起始",
-        h("input", {
-          type: "text",
-          value: state.filters.start,
-          placeholder: "2026-11-27",
-          oninput: function (event) { state.filters.start = event.target.value; }
-        })
-      ]),
-      h("label", {}, [
-        "结束",
-        h("input", {
-          type: "text",
-          value: state.filters.end,
-          placeholder: "2026-11-27",
-          oninput: function (event) { state.filters.end = event.target.value; }
-        })
-      ]),
-      h("label", {}, [
-        "动作",
-        h("select", {
-          onchange: function (event) { state.filters.action = event.target.value; }
-        }, actionOptions())
-      ]),
-      h("label", {}, [
-        "条数",
-        h("select", {
-          onchange: function (event) { state.filters.limit = event.target.value; }
-        }, [
-          h("option", { value: "20", selected: state.filters.limit === "20" }, ["20"]),
-          h("option", { value: "50", selected: state.filters.limit === "50" }, ["50"])
-        ])
-      ]),
+    var actionOptions = Object.keys(state.labels).map(function (key) { return [key, state.labels[key]]; });
+    return h("form", { class: "filters", "aria-label": "筛选行动记录", onsubmit: applyFilters }, [
+      dateFilter("start", "起始时间"),
+      dateFilter("end", "结束时间"),
+      selectFilter("action", "动作", [["", "全部动作"]].concat(actionOptions)),
+      selectFilter("limit", "条数", [["20", "20"], ["50", "50"]]),
       h("button", {
-        type: "button",
-        class: "btn",
-        onclick: function () {
-          state.error = "";
-          loadActions()
-            .then(render)
-            .catch(function (err) {
-              state.error = errorText(err);
-              render();
-            });
-        }
-      }, ["筛选"])
+        type: "submit", class: "btn btn-primary", "data-focus": "filter", "aria-disabled": busy() ? "true" : null
+      }, [icon("filter"), state.filtering ? "筛选中…" : "筛选"])
+    ]);
+  }
+
+  function actionBadge(item) {
+    var tone = "neutral";
+    if (["wake", "woken", "send", "unblock"].includes(item.action)) {
+      tone = "mint";
+    } else if (["sleep", "block", "wake_cancel", "wake_unanswered"].includes(item.action)) {
+      tone = "amber";
+    }
+    return h("span", { class: "badge " + tone }, [item.label]);
+  }
+
+  function actionTable(items) {
+    var headers = ["时间", "动作", "平台", "操作人", "对方", "目标", "原因", "会话"];
+    return h("table", { class: "action-table", role: "table", "aria-labelledby": "actions-heading" }, [
+      h("thead", { role: "rowgroup" }, [h("tr", { role: "row" }, headers.map(function (label) {
+        return h("th", { role: "columnheader", scope: "col" }, [label]);
+      }))]),
+      h("tbody", { role: "rowgroup" }, items.map(function (item) {
+        var values = [time(item.time), actionBadge(item), item.platformId, item.actorName, item.peerId, item.target, item.reason, item.umo];
+        return h("tr", { role: "row" }, values.map(function (value, index) {
+          var empty = value == null || value === "";
+          return h("td", { class: empty ? "cell-empty" : null, role: "cell" }, [
+            h("span", { class: "cell-label", "aria-hidden": "true" }, [headers[index]]),
+            h("span", { class: "cell-value" }, [empty ? "—" : value])
+          ]);
+        }));
+      }))
     ]);
   }
 
   function renderActions() {
-    var rows = state.actions.map(function (item) {
-      return h("tr", {}, [
-        td(item.time),
-        td(item.label),
-        td(item.platformId),
-        td(item.actorName || "—"),
-        td(item.peerId || "—"),
-        td(item.target || "—"),
-        td(item.reason || "—"),
-        td(item.umo || "—")
-      ]);
-    });
-    return h("section", { class: "card" }, [
-      h("h2", {}, ["行动记录"]),
-      h("p", { class: "hint" }, ["记录操作人、对方 QQ 号及行动结果。"]),
+    var count = state.actions ? state.actions.length : null;
+    var loading = state.loading || state.filtering;
+    var emptyText = state.actions ? "没有符合条件的记录。" : (loading ? "加载中…" : "暂时无法读取记录。");
+    return h("section", { class: "panel actions-panel", "aria-labelledby": "actions-heading" }, [
+      panelHeading("actions-heading", "行动记录", "history", count, "记录操作人、对方 QQ 号及行动结果。"),
       renderFilters(),
-      table(["时间", "动作", "平台", "操作人", "对方", "目标", "原因", "会话"], rows, "没有符合条件的记录。")
+      state.actionError && h("div", { class: "notice", role: "alert" }, [state.actionError]),
+      h("div", { class: "action-results", "aria-busy": String(loading) }, [count
+        ? actionTable(state.actions)
+        : emptyState("history", emptyText)])
     ]);
   }
 
-  // ------------------------------------------------------------ 启动
-
-  function boot() {
+  if (!bridge || typeof bridge.apiGet !== "function") {
     var root = document.getElementById("app");
-    if (!bridge || typeof bridge.apiGet !== "function") {
-      replace(
-        root,
-        h("div", { class: "boot" }, [
-          "请在 AstrBot 管理面板的「插件页面」里打开这个页面。"
-        ])
-      );
-      root.removeAttribute("aria-busy");
-      return;
-    }
+    root.replaceChildren(h("div", { class: "boot", role: "status" }, ["请在 AstrBot 管理面板的「插件页面」里打开这个页面。"]));
+    root.removeAttribute("aria-busy");
+  } else {
     reload();
   }
-
-  boot();
 })();
