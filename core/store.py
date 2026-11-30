@@ -35,9 +35,12 @@ MAX_LOG_LIMIT = 50
 DEFAULT_LOG_LIMIT = 20
 MAX_ACTION_REASON_CHARS = 200
 _REASON_MARKUP = str.maketrans("<>[]", "＜＞［］")
-# 提示词「近况」块里每条行动能带的一个称呼/目标最多显示这么多字：
-# 块要算进 1200 字上限，长 QQ 号或长昵称必须截断
+# 近况块计入 1200 字上限。昵称可缩短，数字标识必须完整显示或整项省略。
 BRIEF_FIELD_CHARS = 6
+BRIEF_QQ_ID_CHARS = 20
+OPERATOR_DASHBOARD = "管理页"
+OPERATOR_ADMIN = "管理员"
+OPERATOR_SYSTEM = "系统"
 # 私聊对象存在 meta 里的键前缀，值为对方称呼；只记称呼，不记消息正文
 PEER_META_PREFIX = "peer:"
 MAX_DEFERRED_PER_TARGET = 3
@@ -86,6 +89,33 @@ ACTION_LABELS = {
     ACTION_LIST_ACTIONS: "查询行动",
 }
 
+# These actions were written with the affected person's ID in target. Their UMO
+# may instead belong to the caller, so never fall back to it if target is unknown.
+_PEER_FROM_TARGET = (
+    ACTION_BLOCK, ACTION_UNBLOCK, ACTION_SEND, ACTION_HANDOFF_QUEUED, ACTION_HANDOFF_SKIPPED,
+)
+_PEER_FROM_UMO = (
+    ACTION_WAKE, ACTION_SLEEP, ACTION_SLEEP_REQUEST, ACTION_SLEEP_OPINION, ACTION_SKIP,
+    ACTION_WAKE_LATER, ACTION_WAKE_CANCEL, ACTION_WOKEN, ACTION_WAKE_UNANSWERED, ACTION_LIST_ACTIONS,
+)
+
+
+def _action_peer_id(action: str, platform_id: str, umo: str, target: str) -> str:
+    if not platform_id:
+        return ""
+    prefix = f"{platform_id}:FriendMessage:"
+    session_id = umo.removeprefix(prefix)
+    if umo and (session_id == umo or not session_id or ":" in session_id):
+        return ""
+    if action in _PEER_FROM_TARGET:
+        candidate = target
+    elif action in _PEER_FROM_UMO:
+        candidate = session_id
+    else:
+        return ""
+    return candidate if candidate.isascii() and candidate.isdigit() else ""
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -99,7 +129,9 @@ CREATE TABLE IF NOT EXISTS actions (
     umo TEXT NOT NULL DEFAULT '',
     peer_name TEXT NOT NULL DEFAULT '',
     target TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT ''
+    reason TEXT NOT NULL DEFAULT '',
+    peer_id TEXT NOT NULL DEFAULT '',
+    actor_name TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_actions_ts ON actions (ts);
 CREATE TABLE IF NOT EXISTS pending_wakes (
@@ -179,6 +211,8 @@ class ActionRecord:
     peer_name: str
     target: str
     reason: str
+    peer_id: str = ""
+    actor_name: str = ""
 
     @property
     def label(self) -> str:
@@ -273,9 +307,9 @@ def format_action_reason(reason: str, *, summary: str = "") -> str:
 def format_action(record: ActionRecord) -> str:
     """把一条行动记录排成一行，供 whale_list_actions 交给模型。"""
     parts = [f"{format_ts(record.ts)} {record.label}"]
-    if record.peer_name:
-        parts.append(f"对方：{record.peer_name}")
-    if record.target and record.target != record.peer_name:
+    if record.peer_id:
+        parts.append(f"对方 QQ ID：{record.peer_id}")
+    if record.target and record.target != record.peer_id:
         parts.append(f"目标：{record.target}")
     if record.reason:
         parts.append(f"原因：{record.reason}")
@@ -285,11 +319,7 @@ def format_action(record: ActionRecord) -> str:
 
 
 def _brief_field(text: str) -> str:
-    """截断一个字段；块的长度上限因此是固定的（PLAN 3.13.1 的 1200 字）。
-
-    近况块会注入同一机器人每个私聊的提示词，而对方可以改昵称：换行、
-    制表符和尖括号/方括号都要清掉，免得在别的私聊里伪造出一行或多行。
-    """
+    """把近况块中的非 QQ 目标压成单行短标签。"""
     value = " ".join(str(text or "").split())
     value = (
         value.replace("<", "＜")
@@ -304,12 +334,16 @@ def _brief_field(text: str) -> str:
 
 
 def format_action_brief(record: ActionRecord) -> str:
-    """把一条行动压成提示词里的一小段：时间、动作、对方/目标，不带原因与会话。"""
+    """把行动压成时间、动作与对方 QQ（或短目标），不带原因与会话。"""
     parts = [time.strftime("%m-%d %H:%M", time.localtime(record.ts)), record.label]
-    if record.peer_name:
-        parts.append(_brief_field(record.peer_name))
-    if record.target and record.target != record.peer_name:
-        parts.append("→" + _brief_field(record.target))
+    if record.peer_id and len(record.peer_id) <= BRIEF_QQ_ID_CHARS:
+        parts.append(f"QQ {record.peer_id}")
+    elif not record.peer_id and record.target:
+        target = _brief_field(record.target)
+        if record.action not in _PEER_FROM_TARGET and not (
+            record.target.isdigit() and len(target) != len(record.target)
+        ):
+            parts.append("→" + target)
     return " ".join(parts)
 
 
@@ -375,6 +409,20 @@ class StateStore:
                 conn.execute("ALTER TABLE deferred_handoffs ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''")
             if "claim_until" not in columns:
                 conn.execute("ALTER TABLE deferred_handoffs ADD COLUMN claim_until REAL NOT NULL DEFAULT 0")
+            action_columns = {column["name"] for column in conn.execute("PRAGMA table_info(actions)")}
+            if "peer_id" not in action_columns:
+                conn.execute("ALTER TABLE actions ADD COLUMN peer_id TEXT NOT NULL DEFAULT ''")
+                # One transaction, bounded batches, and no guesses about legacy operators.
+                rows = conn.execute("SELECT id, action, platform_id, umo, target FROM actions")
+                while batch := rows.fetchmany(1000):
+                    updates = []
+                    for row in batch:
+                        peer_id = _action_peer_id(row["action"], row["platform_id"], row["umo"], row["target"])
+                        if peer_id:
+                            updates.append((peer_id, row["id"]))
+                    conn.executemany("UPDATE actions SET peer_id = ? WHERE id = ?", updates)
+            if "actor_name" not in action_columns:
+                conn.execute("ALTER TABLE actions ADD COLUMN actor_name TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     # -------------------------------------------------------- 行动记录
@@ -388,25 +436,23 @@ class StateStore:
         peer_name: str = "",
         target: str = "",
         reason: str = "",
+        actor_name: str = "",
         ts: float | None = None,
     ) -> int:
         """记一条行动。调用方只传动作和定位信息，不传任何正文。"""
         if action not in ACTION_LABELS:
             raise ValueError(f"未知的行动记录类型：{action}")
         moment = time.time() if ts is None else float(ts)
+        platform_id, umo, target = str(platform_id or ""), str(umo or ""), str(target or "")
+        peer_id = _action_peer_id(action, platform_id, umo, target)
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "INSERT INTO actions "
-                "(ts, action, platform_id, umo, peer_name, target, reason) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(ts, action, platform_id, umo, peer_name, target, reason, peer_id, actor_name) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    moment,
-                    action,
-                    str(platform_id or ""),
-                    str(umo or ""),
-                    str(peer_name or ""),
-                    str(target or ""),
-                    str(reason or ""),
+                    moment, action, platform_id, umo, str(peer_name or ""), target,
+                    str(reason or ""), peer_id, str(actor_name or ""),
                 ),
             )
             conn.commit()
@@ -425,7 +471,7 @@ class StateStore:
         """按时间段/机器人/动作查行动记录，从新到旧；最多 MAX_LOG_LIMIT 条。"""
         count = max(1, min(int(limit), MAX_LOG_LIMIT))
         sql = (
-            "SELECT id, ts, action, platform_id, umo, peer_name, target, reason "
+            "SELECT id, ts, action, platform_id, umo, peer_name, target, reason, peer_id, actor_name "
             "FROM actions WHERE 1 = 1"
         )
         params: list = []
@@ -459,6 +505,8 @@ class StateStore:
                 peer_name=str(row["peer_name"]),
                 target=str(row["target"]),
                 reason=str(row["reason"]),
+                peer_id=str(row["peer_id"]),
+                actor_name=str(row["actor_name"]),
             )
             for row in rows
         ]

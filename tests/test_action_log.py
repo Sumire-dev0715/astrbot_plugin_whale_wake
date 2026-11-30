@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
-from support import FakeClock, FakeEvent, StubMessage, StubPart, make_plugin, run, store
+from support import FakeClock, FakeEvent, FakeRequest, StubMessage, StubPart, make_plugin, run, store
 
 
 def _count_rows(plugin) -> int:
@@ -89,6 +91,8 @@ def test_actions_table_has_no_content_columns(tmp_path):
         "platform_id",
         "umo",
         "peer_name",
+        "peer_id",
+        "actor_name",
         "target",
         "reason",
     }
@@ -122,6 +126,8 @@ def test_action_log_has_no_message_or_memory_content(tmp_path):
         ("unblock", "给对方一次机会"), ("block", "骚扰"), ("skip", "今天累了"),
     ]
     assert all(record.umo and record.peer_name for record in records)
+    assert all(record.peer_id == "123" for record in records)
+    assert all(record.actor_name == "机器人（Bot-A）" for record in records)
     assert all(record.ts > 0 for record in records)
 
 
@@ -168,6 +174,8 @@ def test_wakeup_tools_log_reasons_and_keep_time_summaries(tmp_path):
         ("sleep", "等叫醒；休息"),
     ]
     assert records[0].target == records[1].target == str(pending.id)
+    assert all(record.peer_id == "123" for record in records)
+    assert all(record.actor_name == "机器人（Bot-A）" for record in records)
     assert all(note not in store.format_action(record) for record in records)
 
 
@@ -190,7 +198,7 @@ def test_actions_are_kept_and_whale_list_actions_caps_at_50(tmp_path):
     event = FakeEvent()
     lines = run(plugin.whale_list_actions(event, "", "", 999)).splitlines()
     assert len(lines) == 50
-    assert "人59" in lines[0]  # 从新到旧
+    assert "对方 QQ ID：59" in lines[0]  # 从新到旧
 
 
 def test_whale_list_actions_filters_by_time(tmp_path):
@@ -202,16 +210,16 @@ def test_whale_list_actions_filters_by_time(tmp_path):
             ts=base + offset,
             platform_id="Bot-A",
             umo="Bot-A:FriendMessage:1",
-            peer_name=f"人{offset}",
+            reason=f"原因{offset}",
         )
     start = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base + 30))
     end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base + 90))
 
     text = run(plugin.whale_list_actions(FakeEvent(), start, end))
 
-    assert "人60" in text
-    assert "人0" not in text
-    assert "人120" not in text
+    assert "原因60" in text
+    assert "原因0" not in text
+    assert "原因120" not in text
     assert len(text.splitlines()) == 1
 
 
@@ -279,7 +287,7 @@ def test_block_and_unblock_actions_name_the_blocked_person(tmp_path):
     records = plugin.store.query_actions()
     assert [record.action for record in records] == ["unblock", "block"]
     for record in records:
-        assert record.target == "123"
+        assert record.target == record.peer_id == "123"
         assert record.peer_name == ""  # 只在别的会话按 QQ 操作，不知道对方名字
     assert "当前人" not in {record.peer_name for record in records}
 
@@ -292,7 +300,7 @@ def test_unblock_action_uses_stored_blocked_name(tmp_path):
     unblock = plugin.store.query_actions()[0]
     assert unblock.action == "unblock"
     assert unblock.peer_name == "小林"
-    assert unblock.target == "123"
+    assert unblock.target == unblock.peer_id == "123"
 
 
 def test_numeric_time_arguments(tmp_path):
@@ -307,7 +315,7 @@ def test_numeric_time_arguments(tmp_path):
 
     text = run(plugin.whale_list_actions(FakeEvent(), 1_700_000_000, 1_700_000_100))
 
-    assert "甲" in text
+    assert "对方 QQ ID：1" in text
     assert store.parse_time(1_700_000_000) == 1_700_000_000.0
 
 
@@ -387,5 +395,91 @@ def test_whale_list_actions_only_shows_current_platform(tmp_path):
 
     text = run(plugin.whale_list_actions(FakeEvent(platform_id="Bot-A")))
 
-    assert "甲" in text and "甲的原因" in text
-    assert "乙" not in text and "乙的原因" not in text
+    assert "对方 QQ ID：1" in text and "甲的原因" in text
+    assert "对方 QQ ID：2" not in text and "乙的原因" not in text
+
+
+
+def test_action_identity_migration_backfills_only_known_subjects(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    full_id = "01234567890123456789"
+    old_rows = [
+        ("skip", "qq-bot", f"qq-bot:FriendMessage:{full_id}", "", full_id),
+        ("block", "qq-bot", "qq-bot:FriendMessage:123", "9876543210", "9876543210"),
+        ("unblock", "qq-bot", "", "7654321098", "7654321098"),
+        ("send", "qq-bot", "qq-bot:FriendMessage:123", "6543210987", "6543210987"),
+        ("handoff_queued", "qq-bot", "qq-bot:FriendMessage:123", "1234567890", "1234567890"),
+        ("handoff_skipped", "qq-bot", "qq-bot:FriendMessage:123", "1234567890", "1234567890"),
+        ("wake_cancel", "qq-bot", "qq-bot:FriendMessage:777", "42", "777"),
+        ("wake_cancel", "qq-bot", "", "42", ""),
+        ("block", "qq-bot", "qq-bot:FriendMessage:123", "未知", ""),
+        ("block", "qq-bot", "QQ-B:FriendMessage:123", "987", ""),
+        ("skip", "qq-bot", "QQ-B:FriendMessage:123", "", ""),
+        ("skip", "qq-bot", "qq-bot:GroupMessage:123", "", ""),
+        ("skip", "qq-bot", "qq-bot:FriendMessage:１２３", "", ""),
+        ("skip", "qq-bot", "qq-bot:FriendMessage:123:456", "", ""),
+        ("skip", "", "qq-bot:FriendMessage:123", "", ""),
+        ("legacy_unknown", "qq-bot", "qq-bot:FriendMessage:123", "456", ""),
+    ]
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO meta VALUES ('schema_version', '1');
+            CREATE TABLE actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, action TEXT NOT NULL,
+                platform_id TEXT NOT NULL, umo TEXT NOT NULL, peer_name TEXT NOT NULL,
+                target TEXT NOT NULL, reason TEXT NOT NULL
+            );
+        """)
+        conn.executemany(
+            "INSERT INTO actions (ts, action, platform_id, umo, peer_name, target, reason) "
+            "VALUES (?, ?, ?, ?, '11111', ?, '99999')",
+            [(idx, action, platform, umo, target)
+             for idx, (action, platform, umo, target, _) in enumerate(old_rows)],
+        )
+
+    state = store.StateStore(path)
+    state.init()
+    state.init()
+    rows = state.query_actions(limit=50)
+    assert [record.peer_id for record in reversed(rows)] == [row[-1] for row in old_rows]
+    assert all(record.actor_name == "" for record in rows)
+    assert all(record.reason == "99999" and record.peer_name == "11111" for record in rows)
+    assert "对方 QQ ID：" + full_id in store.format_action(rows[-1])
+
+
+def test_actions_use_verified_login_cached_by_bot_and_adapter(tmp_path, monkeypatch):
+    plugin = make_plugin(tmp_path)
+    calls = []
+
+    async def login_info(*, action, self_id):
+        calls.append((action, self_id))
+        return {"user_id": 10000, "nickname": "鲸醒​"}
+
+    client = SimpleNamespace(call_action=login_info)
+    monkeypatch.setattr(plugin.context, "get_platform_inst", lambda _: SimpleNamespace(get_client=lambda: client), raising=False)
+
+    async def scenario():
+        event = FakeEvent(name="私聊昵称")
+        event.bot = client
+        await plugin.gate_blocked(event)
+        for _ in range(2):
+            await plugin.inject_private_guidance(event, FakeRequest())
+        await plugin.whale_schedule_wakeup(event, minutes=5)
+        assert plugin._bot_actor("Bot-A") == "鲸醒"
+        assert plugin.store.query_actions()[0].actor_name == "鲸醒"
+
+        # The OneBot endpoint can return the wrong account. Do not cache its name.
+        replacement = FakeEvent(self_id="20000", name="冒充机器人")
+        replacement.bot = client
+        await plugin.gate_blocked(replacement)
+        await plugin.inject_private_guidance(replacement, FakeRequest())
+        await plugin.whale_skip_reply(replacement)
+        assert plugin.store.query_actions()[0].actor_name == "机器人（Bot-A）"
+
+        second_adapter = FakeEvent(platform_id="Bot-B")
+        await plugin.whale_skip_reply(second_adapter)
+        assert plugin.store.query_actions()[0].actor_name == "机器人（Bot-B）"
+
+    run(scenario())
+    assert calls == [("get_login_info", "10000"), ("get_login_info", "20000")]

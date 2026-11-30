@@ -5,7 +5,7 @@
 - ``core/prompts.py`` 的鲸醒说明；
 - 每个 LLM 工具的名字、AstrBot 实际发送的完整 description（短描述与长
   描述），以及参数说明（口径同 AstrBot 4.29.4 的 ``register_llm_tool``）；
-- 近况块的最坏情况：5 条行动都取最长动作名，称呼/目标各取截断上限，
+- 近况块的最坏情况：5 条行动都取可显示 QQ 的最长动作名及完整 QQ 的上限，
   状态取「睡着，挂着 99+ 个唤醒，有待处理的睡眠申请」。实际块不会比它更长。
 
 ``total`` = 说明 + 全部工具声明 + 近况块，上限 1200 字。
@@ -99,16 +99,22 @@ def worst_case_recent() -> str:
     store = astrbot_stub.import_core("store")
     prompts = astrbot_stub.import_core("prompts")
     base = 1_700_000_000.0
+    redacted = (store.ACTION_SEND, store.ACTION_HANDOFF_SKIPPED)
+    longest_action = max(
+        (action for action in store.ACTION_LABELS if action not in (*store.CALL_ONLY_ACTIONS, *redacted)),
+        key=lambda action: len(store.ACTION_LABELS[action]),
+    )
     records = [
         store.ActionRecord(
             id=index + 1,
             ts=base + index * 60,
-            action=store.ACTION_SEND,
+            action=longest_action,
             platform_id="platform",
             umo="platform:FriendMessage:123456789",
-            peer_name="称" * 20,
-            target="9" * 20,
+            peer_name="",
+            target="",
             reason="",
+            peer_id="9" * store.BRIEF_QQ_ID_CHARS,
         )
         for index in range(5)
     ]

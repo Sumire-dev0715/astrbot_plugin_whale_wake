@@ -47,6 +47,8 @@ from .store import (
     ACTION_WAKE_LATER,
     ACTION_WAKE_UNANSWERED,
     ACTION_WOKEN,
+    OPERATOR_ADMIN,
+    OPERATOR_SYSTEM,
     PendingWake,
     StateStore,
     UnreadRecord,
@@ -278,6 +280,7 @@ class WakeRuntime:
         umo: str = "",
         peer_name: str = "",
         reason: str = "",
+        actor_name: str = OPERATOR_SYSTEM,
     ) -> str:
         """睡下；``until`` 为空表示一直睡到有人叫醒。"""
         platform_id = str(platform_id or "").strip()
@@ -294,6 +297,7 @@ class WakeRuntime:
         self._remember_sleep_session(platform_id, umo, peer_name)
         self._record(
             ACTION_SLEEP,
+            actor_name=actor_name,
             platform_id=platform_id,
             umo=umo,
             peer_name=peer_name,
@@ -434,6 +438,7 @@ class WakeRuntime:
                     )
         self._record(
             ACTION_WAKE,
+            actor_name=OPERATOR_ADMIN if manual else OPERATOR_SYSTEM,
             platform_id=platform_id,
             umo=umo,
             peer_name=peer_name,
@@ -540,6 +545,7 @@ class WakeRuntime:
         window_minutes: float = 0,
         times: int = 1,
         reason: str = "",
+        actor_name: str = OPERATOR_SYSTEM,
     ) -> tuple[int | None, str]:
         """挂一个唤醒，返回 (编号, 回执)；失败时编号为 None。"""
         now = self.clock()
@@ -633,6 +639,7 @@ class WakeRuntime:
             self._save_pending_times(pending_id, pending_times)
         self._record(
             ACTION_WAKE_LATER,
+            actor_name=actor_name,
             platform_id=platform_id,
             umo=umo,
             peer_name=peer_name,
@@ -648,7 +655,8 @@ class WakeRuntime:
         return pending_id, f"约好了，编号 {pending_id}：{format_ts(due_at)}。"
 
     def cancel(
-        self, pending_id: int, *, platform_id: str | None = None, reason: str = ""
+        self, pending_id: int, *, platform_id: str | None = None, reason: str = "",
+        actor_name: str = OPERATOR_SYSTEM,
     ) -> str:
         """按编号取消一个唤醒。"""
         try:
@@ -672,6 +680,7 @@ class WakeRuntime:
             return "暂时取消不了，等会儿再试。"
         self._record(
             ACTION_WAKE_CANCEL,
+            actor_name=actor_name,
             platform_id=pending.platform_id,
             umo=pending.umo,
             peer_name=_peer_of(self.store, pending),
@@ -847,6 +856,7 @@ class WakeRuntime:
         # 部署前提（提供商唤醒前缀、平台白名单等），加载时会对已知项记 warning
         self._record(
             ACTION_WOKEN,
+            actor_name=OPERATOR_SYSTEM,
             platform_id=pending.platform_id,
             umo=pending.umo,
             peer_name=peer_name,
@@ -1031,6 +1041,7 @@ class WakeRuntime:
         try:
             self.store.record_action(
                 ACTION_WAKE_UNANSWERED,
+                actor_name=OPERATOR_SYSTEM,
                 ts=self.clock(),
                 platform_id=pending.platform_id,
                 umo=pending.umo,

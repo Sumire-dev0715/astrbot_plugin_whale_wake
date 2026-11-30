@@ -22,8 +22,7 @@ def test_recent_block_lists_five_newest_actions_of_this_bot(tmp_path):
             store.ACTION_SKIP,
             ts=base + index,
             platform_id="Bot-A",
-            umo="Bot-A:FriendMessage:1",
-            peer_name=f"人{index}",
+            umo=f"Bot-A:FriendMessage:0123456789{index}",
         )
     # 另一个机器人的记录不能出现在这个机器人的提示词里
     plugin.store.record_action(
@@ -48,9 +47,9 @@ def test_recent_block_lists_five_newest_actions_of_this_bot(tmp_path):
     assert "调用原因" not in block
     assert len(block.splitlines()) == 7
     assert "醒着" in block
-    assert "人6" in block and "人2" in block
-    assert "人1" not in block and "人0" not in block
-    assert "别的人" not in block
+    assert "QQ 01234567896" in block and "QQ 01234567892" in block
+    assert "QQ 01234567891" not in block and "QQ 01234567890" not in block
+    assert store.ACTION_LABELS[store.ACTION_BLOCK] not in block
 
 
 def test_recent_block_reports_sleeping_and_pending_count(tmp_path):
@@ -118,4 +117,22 @@ def test_recent_block_sanitizes_nickname_newlines(tmp_path):
     assert marker == prompts.RECENT_MARKER
     assert state.startswith("当前状态：")
     assert "（系统提醒）" not in action
-    assert "小王" in action
+    assert "小王" not in action
+    assert action.endswith("不回 QQ 1")
+
+
+
+def test_recent_block_omits_an_overbudget_id_whole(tmp_path):
+    plugin = make_plugin(tmp_path)
+    peer_id = "9" * (store.BRIEF_QQ_ID_CHARS + 1)
+    plugin.store.record_action(
+        store.ACTION_BLOCK,
+        platform_id="Bot-A",
+        umo="Bot-A:FriendMessage:123",
+        target=peer_id,
+    )
+    event = FakeEvent()
+    request = FakeRequest("")
+    run(plugin.inject_private_guidance(event, request))
+    assert _block(request).splitlines()[-1].endswith("拉黑")
+    assert f"对方 QQ ID：{peer_id}" in run(plugin.whale_list_actions(event))

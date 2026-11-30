@@ -134,7 +134,8 @@ def test_unblock_is_the_escape_hatch(tmp_path, monkeypatch):
     assert result["status"] == "ok"
     assert "已解除" in result["data"]["message"]
     assert plugin.store.is_blocked("Bot-A", "123") is False
-    assert [record.action for record in plugin.store.query_actions()] == ["unblock"]
+    record, = call(dashboard, "actions")["data"]["records"]
+    assert (record["action"], record["peerId"], record["actorName"]) == ("unblock", "123", "管理页")
 
     released = FakeEvent(platform_id="Bot-A", sender_id="123", name="小林")
     run(plugin.gate_blocked(released))
@@ -164,7 +165,7 @@ def test_unblock_requires_both_ids(tmp_path):
 def test_cancel_pending(tmp_path):
     plugin, dashboard = setup(tmp_path)
     pending_id = plugin.store.add_pending(
-        "Bot-A", "Bot-A:FriendMessage:200", time.time() + 600, note="喝水"
+        "Bot-A", "Bot-A:FriendMessage:01234567890123456789", time.time() + 600, note="喝水"
     )
     REQUEST.body = {"id": pending_id}
 
@@ -172,7 +173,10 @@ def test_cancel_pending(tmp_path):
 
     assert result["status"] == "ok"
     assert plugin.store.list_pending() == []
-    assert [record.action for record in plugin.store.query_actions()] == ["wake_cancel"]
+    record, = call(dashboard, "actions")["data"]["records"]
+    assert record["action"] == "wake_cancel"
+    assert record["peerId"] == "01234567890123456789"
+    assert record["actorName"] == "管理页"
 
 
 def test_cancel_rejects_bad_or_missing_ids(tmp_path):
@@ -215,6 +219,8 @@ def test_actions_filter_by_time_and_action(tmp_path):
     records = result["data"]["records"]
     assert [record["action"] for record in records] == ["skip"]
     assert records[0]["peerName"] == "小林"
+    assert records[0]["peerId"] == "1"
+    assert records[0]["actorName"] == ""
     assert result["data"]["labels"]["skip"] == "不回"
 
 

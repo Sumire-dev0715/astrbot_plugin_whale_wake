@@ -52,18 +52,13 @@ def test_prompt_budget_includes_optional_reason_for_all_tools():
 
 
 def test_recent_block_worst_case_is_really_the_upper_bound():
-    """近况块按固定上限截断：更长的称呼、目标和次数都不会让它更长。"""
+    """最长的完整 QQ 和次数必须计入近况块预算。"""
     worst = prompt_sizes.worst_case_recent()
     assert worst.startswith(prompts.RECENT_MARKER)
     assert "睡着，挂着 99+ 个唤醒" in worst
-    action_lines = [line for line in worst.splitlines() if "主动发消息" in line]
+    action_lines = worst.splitlines()[2:]
     assert len(action_lines) == 5
-    assert all("→" in line for line in action_lines)
-    longest_label = max(
-        len(label) for action, label in store.ACTION_LABELS.items()
-        if action not in store.CALL_ONLY_ACTIONS
-    )
-    assert longest_label == len(store.ACTION_LABELS[store.ACTION_SEND])
+    assert all(line.endswith(" QQ " + "9" * store.BRIEF_QQ_ID_CHARS) for line in action_lines)
 
 
 def test_recent_block_is_shorter_when_there_is_nothing():

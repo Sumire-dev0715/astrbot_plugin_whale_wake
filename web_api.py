@@ -8,7 +8,7 @@
       失败返回 {"status": "error", "message": "原因", "data": {}}，HTTP 状态码
       一律 200（面板把 status=error 转成页面里的报错文案）。
     - 解封与取消都走聊天工具用的同一套逻辑，行动记录由那一处统一写。
-    - 行动记录只含动作、会话、对方称呼/目标与原因，没有消息正文与记忆正文。
+    - 行动记录包含动作、会话、对方、操作人与原因，不含消息正文与记忆正文。
 
 AstrBot 更早的版本没有 register_web_api，这里静默跳过注册，聊天功能照常。
 
@@ -31,6 +31,7 @@ from .core.store import (
     ACTION_LABELS,
     DEFAULT_LOG_LIMIT,
     MAX_LOG_LIMIT,
+    OPERATOR_DASHBOARD,
     BlockRecord,
     ActionRecord,
     format_ts,
@@ -109,6 +110,8 @@ def _action_info(record: ActionRecord) -> dict:
         "platformId": record.platform_id,
         "umo": record.umo,
         "peerName": record.peer_name,
+        "peerId": record.peer_id,
+        "actorName": record.actor_name,
         "target": record.target,
         "reason": record.reason,
     }
@@ -205,7 +208,7 @@ class WakeDashboard:
         record = self.plugin.store.get_block(platform_id, sender_id)
         if record is None:
             raise ApiError("黑名单里没有这个人。")
-        if not await self.plugin._unblock_peer(platform_id, sender_id):
+        if not await self.plugin._unblock_peer(platform_id, sender_id, actor_name=OPERATOR_DASHBOARD):
             raise ApiError("黑名单里没有这个人。")
         name = record.peer_name or sender_id
         return _ok({"message": f"已解除 {name} 的拉黑。"})
@@ -217,7 +220,7 @@ class WakeDashboard:
             pending_id = int(body.get("id"))
         except (TypeError, ValueError):
             raise ApiError("待唤醒编号不对。") from None
-        message = self.plugin.wake_runtime.cancel(pending_id)
+        message = self.plugin.wake_runtime.cancel(pending_id, actor_name=OPERATOR_DASHBOARD)
         if message == "没有这个唤醒。":
             raise ApiError(message)
         return _ok({"message": message})

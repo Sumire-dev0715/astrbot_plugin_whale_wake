@@ -265,7 +265,7 @@ def test_admin_wake_command_passes_gate_and_wakes(tmp_path):
     plugin = make_plugin(tmp_path)
     clock = FakeClock(1_000_000)
     plugin.wake_runtime.clock = clock
-    _sleep(plugin)
+    run(plugin.whale_start_sleep(FakeEvent(sender_id="456")))
     run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
     star_tools.reset()
 
@@ -291,15 +291,17 @@ def test_admin_wake_command_passes_gate_and_wakes(tmp_path):
     records = plugin.store.query_actions()
     assert [record.action for record in records] == ["wake", "sleep"]
     assert records[0].reason == "管理员唤醒"
+    assert records[0].actor_name == "管理员"
+    assert records[0].peer_id == "999"
     assert (records[0].umo, records[0].peer_name) == (admin.unified_msg_origin, "小王")
 
     req = FakeRequest()
     run(plugin.inject_private_guidance(other_round, req))
     context = "\n".join(part["text"] for part in req.extra_user_content_parts)
-    assert "醒来" in context and "小王" not in context
+    assert "醒来" in context and "小王" not in context and "999" not in context
     log = run(plugin.whale_list_actions(other_round))
-    assert "醒来" in log and "管理员唤醒" not in log and "小王" not in log
-    assert "小王" in run(plugin.whale_list_actions(admin_round))
+    assert "醒来" in log and "管理员唤醒" not in log and "999" not in log
+    assert "对方 QQ ID：999" in run(plugin.whale_list_actions(admin_round))
 
 
 def test_manual_wake_merges_invoker_unread_and_emits_once(tmp_path):

@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from .store import ACTION_SLEEP_REQUEST, StateStore, format_action_reason, parse_time
+from .store import ACTION_SLEEP_REQUEST, OPERATOR_SYSTEM, StateStore, format_action_reason, parse_time
 
 IDLE_SECONDS = 5 * 60
 REQUEST_SECONDS = 15 * 60
@@ -30,6 +30,7 @@ class SleepRequest:
     reason: str
     until: float | None
     expires: float
+    actor_name: str
 
 
 def fixed_times(values: object) -> tuple[float, ...]:
@@ -162,13 +163,16 @@ class SleepCoordinator:
         reason: str = "",
         until: float | None = None,
         owner: asyncio.Task | None = None,
+        actor_name: str = OPERATOR_SYSTEM,
     ) -> str:
         now = self.clock()
         if not platform_id:
             return "拿不到机器人标识，没法申请睡觉。"
         if until is not None and (not math.isfinite(until) or until <= now):
             return "这个时间已经过了，换一个时间再睡。"
-        request = SleepRequest(platform_id, umo, peer_name, reason, until, now + REQUEST_SECONDS)
+        request = SleepRequest(
+            platform_id, umo, peer_name, reason, until, now + REQUEST_SECONDS, actor_name,
+        )
         if self.is_sleeping(platform_id):
             self.cancel(platform_id)
             return self._sleep(request)
@@ -192,7 +196,7 @@ class SleepCoordinator:
         try:
             self.store.record_action(
                 ACTION_SLEEP_REQUEST, platform_id=request.platform_id,
-                umo=request.umo, peer_name=request.peer_name,
+                umo=request.umo, peer_name=request.peer_name, actor_name=request.actor_name,
                 reason=format_action_reason(request.reason, summary=result), ts=self.clock(),
             )
         except Exception:
@@ -201,7 +205,7 @@ class SleepCoordinator:
     def _sleep(self, request: SleepRequest) -> str:
         return self.sleep(
             request.until, platform_id=request.platform_id, umo=request.umo,
-            peer_name=request.peer_name, reason=request.reason,
+            peer_name=request.peer_name, reason=request.reason, actor_name=request.actor_name,
         )
 
     def _decision(self, request: SleepRequest, now: float, *, owner=None) -> str:

@@ -842,7 +842,9 @@ def test_target_outcome_details_are_private_even_in_source_without_feedback(tmp_
     run(_handoff_and_drain(plugin, _event(), target_id, "交接来意"))
     action = store.ACTION_SEND if outcome == "send" else store.ACTION_HANDOFF_SKIPPED
     record, = plugin.store.query_actions(action=action)
-    assert (record.reason, record.target, record.peer_name) == (reason, target_id, target_name)
+    assert (record.reason, record.target, record.peer_name, record.peer_id) == (
+        reason, target_id, target_name, target_id,
+    )
 
     async def scenario():
         for sender_id in ("123", target_id, "999"):

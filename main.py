@@ -43,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 import uuid
 from collections import deque
 from contextvars import Context as TaskContext
@@ -198,6 +199,7 @@ class WhaleWakePlugin(Star):
         self._warned_llm_off: set[str] = set()
         self._handoff_tasks: set[asyncio.Task] = set()
         self._handoff_closed = False
+        self._bot_logins: dict[str, tuple[str, object, float, str]] = {}
 
     async def terminate(self):
         """卸载/重载时收掉定时任务、摘掉管理页路由、强制放掉旧锁。"""
@@ -561,6 +563,7 @@ class WhaleWakePlugin(Star):
         self._strip_builtin_send_tool(req)
         if not self._is_private_user_event(event):
             return
+        await self._remember_bot_login(event)
         # 在全局队列里等过的消息，轮到它时可能已经被拉黑；进模型前再查一次，
         # 不让排队窗口（最多 global_wait_timeout）成为绕过拉黑的口子。
         if self._is_blocked(event):
@@ -709,13 +712,13 @@ class WhaleWakePlugin(Star):
     def _action_for_chat(record: ActionRecord, umo: str) -> ActionRecord:
         """Keep cross-chat handoff outcomes private, even in the originating chat."""
         if record.action in (ACTION_SEND, ACTION_HANDOFF_SKIPPED):
-            return replace(record, umo="", peer_name="", target="", reason="")
+            return replace(record, umo="", peer_name="", peer_id="", target="", reason="")
         if (
             record.action == ACTION_WAKE
             and record.reason == MANUAL_WAKE_REASON
             and record.umo != umo
         ):
-            return replace(record, umo="", peer_name="", target="", reason="")
+            return replace(record, umo="", peer_name="", peer_id="", target="", reason="")
         return record
 
     @staticmethod
@@ -831,7 +834,7 @@ class WhaleWakePlugin(Star):
         """结束这轮并保持静默，下一条消息照常处理。
 
         Args:
-            reason(string): 可选，行动记录用的简短原因，不附正文
+            reason(string): 可选简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -851,7 +854,7 @@ class WhaleWakePlugin(Star):
 
         Args:
             target(string): QQ 号或当前私聊人名，默认当前人
-            reason(string): 可选，行动记录用的简短原因，不附正文
+            reason(string): 可选简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -891,7 +894,7 @@ class WhaleWakePlugin(Star):
 
         Args:
             target(string): QQ 号或黑名单里的名字
-            reason(string): 可选，行动记录用的简短原因，不附正文
+            reason(string): 可选简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -919,7 +922,8 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + "解除拉黑失败")
             return "黑名单暂时读不出来，等会儿再试。"
         if not await self._unblock_peer(
-            platform_id, sender_id, umo=event.unified_msg_origin, reason=reason
+            platform_id, sender_id, umo=event.unified_msg_origin, reason=reason,
+            actor_name=self._bot_actor(platform_id, event=event),
         ):
             return "黑名单里没有这个人。"
         logger.info(LOG_PREFIX + "解除了一条拉黑")
@@ -935,7 +939,7 @@ class WhaleWakePlugin(Star):
         Args:
             target(string): 私聊过的对象的 QQ 号，只能用 ASCII 数字 0–9
             intent(string): 可分享的来意与事实，勿附原话、隐私或成稿
-            reason(string): 可选，行动记录的简短原因
+            reason(string): 可选简短原因，不附正文
             mode(string): now 立即评估（默认）；later 等目标下次实际进模型
             reply_to_source(bool): 仅 now 可选；允许目标把简短反馈留给来源下次进模型
         """
@@ -1072,6 +1076,7 @@ class WhaleWakePlugin(Star):
         self.store.record_action(
             action, platform_id=handoff.platform_id, umo=handoff.source_umo,
             peer_name=handoff.peer_name, target=handoff.sender_id,
+            actor_name=self._bot_actor(handoff.platform_id),
             reason=format_action_reason(reason),
         )
 
@@ -1107,7 +1112,8 @@ class WhaleWakePlugin(Star):
                 self._record_handoff_outcome(ACTION_SEND, handoff, decision.reason)
 
     async def _unblock_peer(
-        self, platform_id: str, sender_id: str, *, umo: str = "", reason: str = ""
+        self, platform_id: str, sender_id: str, *, actor_name: str,
+        umo: str = "", reason: str = "",
     ) -> bool:
         """解除一条拉黑并记进行动记录；没有这个人时返回 False。
 
@@ -1125,6 +1131,7 @@ class WhaleWakePlugin(Star):
                 umo=umo,
                 peer_name=record.peer_name,
                 target=str(sender_id),
+                actor_name=actor_name,
                 reason=format_action_reason(reason),
             )
         except Exception:  # noqa: BLE001 - 已解除，记录失败只记 warning
@@ -1146,7 +1153,7 @@ class WhaleWakePlugin(Star):
             start(string): 起始时间，如 2026-11-27 10:00，默认不限
             end(string): 结束时间，同格式，默认不限
             limit(int): 默认 20，最多 50
-            reason(string): 可选，行动记录用的简短原因，不附正文
+            reason(string): 可选简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -1221,6 +1228,7 @@ class WhaleWakePlugin(Star):
                 platform_id, umo, event.get_sender_name() or "",
                 until=until_ts, reason=format_action_reason(reason),
                 owner=event.get_extra(SLEEP_OWNER_EXTRA),
+                actor_name=self._bot_actor(platform_id, event=event),
             )
         except ValueError as exc:
             return str(exc)
@@ -1248,7 +1256,7 @@ class WhaleWakePlugin(Star):
             note(string): 醒来时的提醒
             window_minutes(int): 或随机唤醒区间，最多 1440 分钟
             times(int): 随机醒几次，最多 5
-            reason(string): 可选，行动记录用的简短原因，不附正文
+            reason(string): 可选简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -1257,6 +1265,7 @@ class WhaleWakePlugin(Star):
                 platform_id=event.get_platform_id(),
                 umo=event.unified_msg_origin,
                 peer_name=event.get_sender_name() or "",
+                actor_name=self._bot_actor(event.get_platform_id(), event=event),
                 at=at,
                 minutes=minutes,
                 note=note,
@@ -1277,13 +1286,14 @@ class WhaleWakePlugin(Star):
 
         Args:
             id(int): 约唤醒返回的编号
-            reason(string): 可选，行动记录用的简短原因，不附正文
+            reason(string): 可选简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
         try:
             return self.wake_runtime.cancel(
-                id, platform_id=event.get_platform_id(), reason=reason
+                id, platform_id=event.get_platform_id(), reason=reason,
+                actor_name=self._bot_actor(event.get_platform_id(), event=event),
             )
         except Exception:  # noqa: BLE001
             logger.warning(LOG_PREFIX + "取消唤醒失败")
@@ -1576,6 +1586,53 @@ class WhaleWakePlugin(Star):
         except Exception:  # noqa: BLE001 - 记不下来也不影响这一轮
             return
 
+    async def _remember_bot_login(self, event: AstrMessageEvent) -> None:
+        """Cache the OneBot login, routed to and verified against the event's bot account."""
+        if event.get_platform_name() != "aiocqhttp":
+            return
+        platform_id = event.get_platform_id()
+        client = getattr(event, "bot", None)
+        self_id = getattr(event, "get_self_id", lambda: "")()
+        call_action = getattr(client, "call_action", None)
+        if not self_id or not callable(call_action):
+            return
+        self_id_text = str(self_id)
+        now = time.monotonic()
+        cached = self._bot_logins.get(platform_id)
+        if cached and cached[0] == self_id_text and cached[1] is client and now < cached[2]:
+            return
+        # Rate-limit failed lookups and concurrent messages as well as successful ones.
+        pending = (self_id_text, client, now + 30, "")
+        self._bot_logins[platform_id] = pending
+        try:
+            result = await asyncio.wait_for(
+                call_action(action="get_login_info", self_id=self_id), timeout=0.5,
+            )
+        except Exception:  # the display name is optional
+            return
+        if not isinstance(result, dict) or str(result.get("user_id")) != self_id_text:
+            return
+        nickname = format_action_reason(result.get("nickname"))
+        if nickname and self._bot_logins.get(platform_id) is pending:
+            self._bot_logins[platform_id] = (self_id_text, client, now + 300, nickname)
+
+    def _bot_actor(self, platform_id: str, *, event: AstrMessageEvent | None = None) -> str:
+        cached = self._bot_logins.get(platform_id)
+        if cached and cached[3] and time.monotonic() < cached[2]:
+            if event is not None:
+                self_id = str(event.get_self_id() or "")
+                client = getattr(event, "bot", None)
+            else:
+                self_id = self._self_id_for(platform_id)
+                try:
+                    adapter = self.context.get_platform_inst(platform_id)
+                    client = adapter.get_client()
+                except Exception:  # adapter unavailable or replaced
+                    client = None
+            if cached[0] == self_id and cached[1] is client:
+                return cached[3]
+        return f"机器人（{platform_id}）" if platform_id else "机器人"
+
     def _self_id_for(self, platform_id: str) -> str:
         try:
             return self.store.get_meta(f"self_id:{platform_id}")
@@ -1620,6 +1677,7 @@ class WhaleWakePlugin(Star):
                 platform_id=event.get_platform_id(),
                 umo=event.unified_msg_origin,
                 peer_name=event.get_sender_name() if peer_name is None else peer_name,
+                actor_name=self._bot_actor(event.get_platform_id(), event=event),
                 target=target,
                 reason=format_action_reason(reason),
             )
