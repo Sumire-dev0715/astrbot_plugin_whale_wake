@@ -189,6 +189,9 @@ class FakeEvent:
     def is_private_chat(self):
         return True
 
+    def is_stopped(self):
+        return False
+
     def get_platform_name(self):
         return "aiocqhttp"
 
@@ -234,15 +237,16 @@ async def main():
     context = FakeContext()
     plugin = WhaleWakePlugin(context, {})
 
-    async def llm_enabled(event):
-        assert event.unified_msg_origin == TARGET
+    async def llm_enabled(umo):
+        assert umo == TARGET
         return True
 
     async def plugin_enabled(umo, name):
         assert (umo, name) == (TARGET, handoff.MEMORY_PLUGIN)
         return True
 
-    SessionServiceManager.should_process_llm_request = staticmethod(llm_enabled)
+    SessionServiceManager.is_session_enabled = staticmethod(llm_enabled)
+    SessionServiceManager.is_llm_enabled_for_session = staticmethod(llm_enabled)
     SessionPluginManager.is_plugin_enabled_for_session = staticmethod(plugin_enabled)
 
     async def submit():

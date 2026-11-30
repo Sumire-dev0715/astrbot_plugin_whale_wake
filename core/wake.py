@@ -35,6 +35,7 @@ import json
 import logging
 import random
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
@@ -75,6 +76,7 @@ PENDING_TIMES_PREFIX = "pending_times:"
 PENDING_DONE_PREFIX = "pending_done:"
 # 已经投递过的次数下标；收尾（推进/删除）失败时下次只补收尾不再发
 PENDING_FIRED_PREFIX = "pending_fired:"
+MANUAL_REMINDER_PREFIX = "manual_wake_reminder:"
 
 MAX_PENDING_PER_SESSION = 3
 MAX_PENDING_GLOBAL = 10
@@ -118,6 +120,8 @@ class WakeRound:
     peer_name: str
     text: str
     kind: str = ROUND_UNREAD
+    unread_through_id: int | None = None
+    manual_reminder: tuple[str, str] | None = None
 
 
 # deliver 返回是否真的投进了事件队列；失败时未读保留，待唤醒往后挪再试
@@ -153,10 +157,10 @@ class WakeRuntime:
         # 新约的唤醒要能叫醒定时循环，不用干等 DEFAULT_TICK_SECONDS
         self._wakeup = asyncio.Event()
         self._unread_retry_at = 0.0
-        # 已经投出去、还没进 agent 的未读：同一个会话别重复发起
-        self._inflight_unread: dict[tuple[str, str], float] = {}
-        # 管理员唤醒可能没有未读；入队失败也要保留这次提醒，待定时器重试。
-        self._pending_manual: dict[tuple[str, str], str] = {}
+        # Each session has at most one current attempt, even if an older event is queued.
+        self._inflight_wakes: dict[tuple[str, str], tuple[WakeRound, float]] = {}
+        self._preparing_wakes: set[int] = set()
+        self._wake_ack_pending: dict[tuple[str, str], WakeRound] = {}
         # 已经发起、还没确认发出的主动消息（含 whale_handoff_to_chat 与到点的自我唤醒），
         # 按会话记占位时间；连发上限要把这段窗口算进去
         self._proactive_reserved: dict[tuple[str, str], list[tuple[object | None, float]]] = {}
@@ -315,20 +319,48 @@ class WakeRuntime:
         """是不是该重投还没真正跑起来的未读。"""
         return self.clock() >= self._unread_retry_at
 
-    async def round_started(self, wake_round: WakeRound) -> None:
-        """合成唤醒真的进入 agent 了：未读那一轮这时才算送达。"""
-        if wake_round.kind != ROUND_UNREAD:
-            return
+    def prepare_round(self, wake_round: WakeRound) -> bool:
+        """Reject stale retries and protect a request preparing to enter the agent."""
+        if wake_round.kind == ROUND_SCHEDULED:
+            return True
+        if not self._round_is_current(wake_round) or self.is_sleeping(wake_round.platform_id):
+            return False
+        round_id = id(wake_round)
+        if round_id in self._preparing_wakes:
+            return False
+        if task := asyncio.current_task():
+            self._preparing_wakes.add(round_id)
+            task.add_done_callback(lambda _: self._preparing_wakes.discard(round_id))
+        return True
+
+    def _round_is_current(self, wake_round: WakeRound) -> bool:
+        current = self._inflight_wakes.get((wake_round.platform_id, wake_round.umo))
+        return current is not None and current[0] is wake_round
+
+    async def round_started(self, wake_round: WakeRound) -> bool:
+        """Acknowledge a wake round once it starts and preserve any later arrivals."""
+        if wake_round.kind == ROUND_SCHEDULED:
+            return True
         async with self._wake_lock:
-            self._inflight_unread.pop(
-                (wake_round.platform_id, wake_round.umo), None
-            )
+            if not self._round_is_current(wake_round):
+                return False
+            key = (wake_round.platform_id, wake_round.umo)
+            self._preparing_wakes.discard(id(wake_round))
+            self._inflight_wakes.pop(key)
+            self._wake_ack_pending[key] = wake_round
+            self._ack_started_rounds()
+            return True
+
+    def _ack_started_rounds(self) -> None:
+        for key, wake_round in list(self._wake_ack_pending.items()):
             try:
-                self.store.clear_unread(
-                    wake_round.platform_id, wake_round.umo
+                self.store.ack_unread_snapshot(
+                    *key, wake_round.unread_through_id, reminder=wake_round.manual_reminder,
                 )
-            except Exception:  # noqa: BLE001 - 清不掉下次 tick 还会重试
-                logger.warning(LOG_PREFIX + "清除未读失败")
+            except Exception:  # noqa: BLE001 - retry the write without another model round
+                logger.warning(LOG_PREFIX + "确认唤醒提醒及未读失败")
+            else:
+                self._wake_ack_pending.pop(key)
 
     # ------------------------------------------------------------ 醒来
 
@@ -367,13 +399,23 @@ class WakeRuntime:
         platform_id = str(platform_id or "").strip()
         delivery_platform = platform_id
         was_sleeping = self.is_sleeping(platform_id)
-        if manual and (not platform_id or not umo or self._blocked(platform_id, umo)):
+        if not was_sleeping or (manual and (
+            not platform_id or not umo or self._blocked(platform_id, umo)
+        )):
             return []
+        if manual:
+            reminder = (
+                f"{MANUAL_REMINDER_PREFIX}{self.clock():020.6f}:{uuid.uuid4().hex}",
+                json.dumps([platform_id, umo, peer_name], ensure_ascii=False),
+            )
+            self.store.persist_manual_wake(
+                f"{SLEEPING_PREFIX}{platform_id}", f"{SLEEP_UNTIL_PREFIX}{platform_id}", reminder,
+            )
+            self._sleeping[platform_id] = False
+            self._sleep_until[platform_id] = None
+        else:
+            self._set_sleeping(platform_id, False, None)
         self.sleep_requests.cancel(platform_id)
-        self._set_sleeping(platform_id, False, None)
-        if manual and was_sleeping:
-            self._pending_manual[(platform_id, umo)] = peer_name
-        unread_items = self.store.list_unread(platform_id=platform_id or None)
         if not umo:
             # 到点醒来没有触发会话：优先记睡下的那个会话，其次最早未读的
             if platform_id:
@@ -381,13 +423,15 @@ class WakeRuntime:
                 peer_name = peer_name or self.store.get_meta(
                     f"{SLEEP_PEER_PREFIX}{platform_id}"
                 )
-            if not umo and unread_items:
-                first = unread_items[0]
-                platform_id, umo, peer_name = (
-                    first.platform_id,
-                    first.umo,
-                    first.peer_name,
-                )
+            if not umo:
+                unread_items = self.store.list_unread(platform_id=platform_id or None)
+                if unread_items:
+                    first = unread_items[0]
+                    platform_id, umo, peer_name = (
+                        first.platform_id,
+                        first.umo,
+                        first.peer_name,
+                    )
         self._record(
             ACTION_WAKE,
             platform_id=platform_id,
@@ -395,54 +439,63 @@ class WakeRuntime:
             peer_name=peer_name,
             reason=reason,
         )
-        rounds = await self._deliver_unread_locked(
-            unread_items, platform_id=delivery_platform
-        )
-        if not was_sleeping and not rounds:
-            logger.debug(LOG_PREFIX + "收到唤醒，但没有新投出去的未读")
-        return rounds
+        return await self._deliver_unread_locked(platform_id=delivery_platform)
 
     async def retry_unread(self) -> list[WakeRound]:
-        """重投还没真正跑起来的未读（仍按最早未读排序）。"""
+        """Retry pending reminders and unread rounds that have yet to start."""
         async with self._wake_lock:
             return await self._deliver_unread_locked()
 
-    async def _deliver_unread_locked(
-        self, unread_items: list[UnreadRecord] | None = None, *, platform_id: str = ""
-    ) -> list[WakeRound]:
-        items = self.store.list_unread() if unread_items is None else unread_items
+    async def _deliver_unread_locked(self, *, platform_id: str = "") -> list[WakeRound]:
+        self._ack_started_rounds()
         targets: dict[tuple[str, str], UnreadRecord | None] = {
-            (item.platform_id, item.umo): item for item in items
+            (item.platform_id, item.umo): item
+            for item in self.store.list_unread(platform_id=platform_id or None)
         }
-        # 保留原来的未读顺序，同时合并叫醒者的未读和手动提醒。
-        for key in self._pending_manual:
-            if not platform_id or key[0] == platform_id:
-                targets.setdefault(key, None)
+        # Merge the waking administrator's private reminder with their unread snapshot.
+        reminders: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+        for key, value in sorted(self.store.list_meta(prefix=MANUAL_REMINDER_PREFIX)):
+            try:
+                bot, umo, name = json.loads(value)
+                if not all(isinstance(part, str) for part in (bot, umo, name)):
+                    continue
+            except (TypeError, ValueError):
+                logger.warning(LOG_PREFIX + "读取手动唤醒提醒失败")
+                continue
+            if not platform_id or bot == platform_id:
+                target = (bot, umo)
+                reminders.setdefault(target, []).append((key, value, name))
+                targets.setdefault(target, None)
         rounds: list[WakeRound] = []
         now = self.clock()
+        self._unread_retry_at = now + UNREAD_RETRY_SECONDS if targets else 0.0
         for key, unread in targets.items():
             target_platform, umo = key
-            if self.is_sleeping(target_platform):
+            if self.is_sleeping(target_platform) or key in self._wake_ack_pending:
                 continue
+            pending = reminders.get(key, [])
             if self._blocked(target_platform, umo):
-                # 拉黑后不再发起任何一轮。未读从队列清掉，内容仍在会话历史里。
-                self._pending_manual.pop(key, None)
-                self._inflight_unread.pop(key, None)
-                if unread is not None:
-                    try:
-                        self.store.clear_unread(target_platform, umo)
-                    except Exception:  # noqa: BLE001 - 清不掉下次还会被过滤
-                        logger.warning(LOG_PREFIX + "清除已拉黑对象的未读失败")
+                # Keep the history, but discard delivery to a blocked contact.
+                self._inflight_wakes.pop(key, None)
+                try:
+                    if unread is not None:
+                        self.store.clear_unread(*key)
+                    for reminder_key, _, _ in pending:
+                        self.store.delete_meta(reminder_key)
+                except Exception:  # noqa: BLE001 - try the cleanup again next tick
+                    logger.warning(LOG_PREFIX + "清理已拉黑对象的唤醒提醒失败")
                 continue
-            committed_at = self._inflight_unread.get(key)
-            if committed_at is not None and now - committed_at < UNREAD_RETRY_SECONDS:
-                # 上一轮还在队列里/还没真正开跑，别重复发起
+            current = self._inflight_wakes.get(key)
+            if current is not None and (
+                id(current[0]) in self._preparing_wakes
+                or now - current[1] < UNREAD_RETRY_SECONDS
+            ):
                 continue
-            sender_id = _sender_of(umo)
-            manual_name = self._pending_manual.get(key)
-            if manual_name is not None:
-                peer_name = manual_name
-                name = format_action_reason(manual_name) or "这位联系人"
+            manual_reminder = None
+            if pending:
+                reminder_key, value, peer_name = pending[0]
+                manual_reminder = (reminder_key, value)
+                name = format_action_reason(peer_name) or "这位联系人"
                 text = f"{name}把你从睡眠中叫醒了"
             elif unread is not None:
                 peer_name = unread.peer_name
@@ -454,21 +507,23 @@ class WakeRuntime:
             wake_round = WakeRound(
                 platform_id=target_platform,
                 umo=umo,
-                sender_id=sender_id,
+                sender_id=_sender_of(umo),
                 peer_name=peer_name,
                 text=f"{REMINDER_PREFIX}{text}。",
                 kind=ROUND_UNREAD if unread is not None else ROUND_MANUAL,
+                unread_through_id=unread.through_id if unread is not None else None,
+                manual_reminder=manual_reminder,
             )
-            if await self._deliver(wake_round):
-                # 手动提醒只入队一次；未读仍由 round_started 确认。
-                self._pending_manual.pop(key, None)
-                if unread is not None:
-                    self._inflight_unread[key] = now
+            self._inflight_wakes[key] = (wake_round, self.clock())
+            try:
+                delivered = await self._deliver(wake_round)
+            except asyncio.CancelledError:
+                self._inflight_wakes.pop(key, None)
+                raise
+            if delivered:
                 rounds.append(wake_round)
-        if items or self._pending_manual:
-            self._unread_retry_at = now + UNREAD_RETRY_SECONDS
-        else:
-            self._unread_retry_at = 0.0
+            else:
+                self._inflight_wakes.pop(key, None)
         return rounds
 
     # ------------------------------------------------------------ 约唤醒
@@ -721,12 +776,10 @@ class WakeRuntime:
             for pending in self.store.list_pending():
                 if pending.due_at <= now:
                     await self._fire_pending(pending, missed=True)
-            if not self.is_sleeping():
-                try:
-                    if self.store.list_unread():
-                        await self.retry_unread()
-                except Exception:  # noqa: BLE001
-                    logger.warning(LOG_PREFIX + "重投未读失败")
+            try:
+                await self.retry_unread()
+            except Exception:  # noqa: BLE001
+                logger.warning(LOG_PREFIX + "重投唤醒失败")
 
     async def _fire_pending(self, pending: PendingWake, *, missed: bool) -> None:
         if self._pending_done(pending.id):
@@ -779,9 +832,9 @@ class WakeRuntime:
         )
         # 发起前先占一个连发名额：计数要等回复真的发出后才加，不占的话同一
         # 会话多个唤醒同时到点会全部投出去，突破「最多连发 2 条」
-        self.reserve_proactive(pending.platform_id, pending.umo)
+        self.reserve_proactive(pending.platform_id, pending.umo, token=wake_round)
         if not await self._deliver(wake_round):
-            self.release_proactive(pending.platform_id, pending.umo)
+            self.release_proactive(pending.platform_id, pending.umo, token=wake_round)
             # 投不出去就往后挪，不消费次数也不记“被唤醒”
             try:
                 self.store.reschedule_pending(

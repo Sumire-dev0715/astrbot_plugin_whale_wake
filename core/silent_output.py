@@ -1,58 +1,95 @@
-"""Buffer the AstrBot runner's output until a private turn decides whether to reply."""
+"""Hold a private turn's deliveries until the runner has decided whether to reply."""
 
 from __future__ import annotations
 
 from contextlib import aclosing, contextmanager
+from dataclasses import dataclass
 from functools import wraps
 
 from . import skip
 
 ENABLED = "_whale_buffer_output"
+ON_REPLY_SENT = "_whale_on_reply_sent"
+
+
+@dataclass(frozen=True)
+class Delivery:
+    chain: object
+    result: object = None
+    direct: bool = False
+
+
+@contextmanager
+def _override_send(event, send):
+    original = vars(event).get("send")
+    event.send = send
+    try:
+        yield
+    finally:
+        if original is None:
+            del event.send
+        else:
+            event.send = original
+
+
+def _discard_turn(event) -> bool:
+    return bool(event.get_extra(skip.SKIP_FLAG) or event.get_extra(skip.SUPPRESSED))
 
 
 def _buffer_runner(run_agent):
     @wraps(run_agent)
     async def buffered(runner, *args, **kwargs):
         event = runner.run_context.context.event
-        if not event.get_extra(ENABLED):
-            async with aclosing(run_agent(runner, *args, **kwargs)) as output:
+        async with aclosing(run_agent(runner, *args, **kwargs)) as output:
+            if not event.get_extra(ENABLED):
                 async for chain in output:
                     yield chain
-            return
+                return
 
-        deliveries = []
-        send = event.send
-        instance_send = vars(event).get("send")
+            deliveries: list[Delivery] = []
+            send = event.send
 
-        async def queue_send(chain):
-            deliveries.append((True, chain, None))
+            async def queue_send(chain):
+                deliveries.append(Delivery(chain, direct=True))
 
-        event.send = queue_send
-        try:
-            async with aclosing(run_agent(runner, *args, **kwargs)) as output:
+            with _override_send(event, queue_send):
                 async for chain in output:
-                    deliveries.append((False, chain, event.get_result()))
-        finally:
-            if instance_send is None:
-                del event.send
-            else:
-                event.send = instance_send
+                    deliveries.append(Delivery(chain, event.get_result()))
 
-        if event.get_extra(skip.SKIP_FLAG) or event.get_extra(skip.SUPPRESSED):
-            event.clear_result()
-            return
-        for direct, chain, result in deliveries:
-            if event.is_stopped():
-                break
-            if direct and skip.is_placeholder_chain(chain):
-                continue
-            if direct:
+            terminal_result = event.get_result()
+            if _discard_turn(event):
+                event.clear_result()
+                return
+
+            # AstrBot may set a final error without yielding it. Keep it out of
+            # replay so a preceding draft cannot overwrite it.
+            async def send_reply(chain):
                 await send(chain)
-            else:
-                if result is not None:
-                    event.set_result(result)
-                yield chain
-                if result is not None:
+                callback = event.get_extra(ON_REPLY_SENT)
+                if callback and getattr(chain, "chain", None):
+                    callback()
+
+            try:
+                for delivery in deliveries:
+                    if event.is_stopped():
+                        break
+                    if delivery.direct:
+                        if not skip.is_placeholder_chain(delivery.chain):
+                            await send(delivery.chain)
+                        continue
+                    if delivery.result is None:
+                        yield delivery.chain
+                        continue
+                    event.set_result(delivery.result)
+                    if getattr(delivery.result, "is_llm_result", lambda: False)():
+                        with _override_send(event, send_reply):
+                            yield delivery.chain
+                    else:
+                        yield delivery.chain
+            finally:
+                if terminal_result is not None:
+                    event.set_result(terminal_result)
+                else:
                     event.clear_result()
 
     return buffered

@@ -20,6 +20,8 @@ EVENT_EXTRA = "whale_wake_handoff_review"
 REAL_TURN = "whale_wake_handoff_real_turn"
 DEFERRED_SEEN = "whale_wake_handoff_deferred_seen"
 DEFERRED_ACTIVE = "whale_wake_handoff_deferred_active"
+DEFERRED_CLAIM = "whale_wake_handoff_deferred_claim"
+DEFERRED_SKIP = "whale_wake_handoff_deferred_skip"
 MEMORY_READY = "whale_wake_handoff_memory_ready"
 MEMORY_PLUGIN = "astrbot_plugin_memory_pod"
 LEGACY_MEMORY_PLUGIN = "astrbot_plugin_memory_beyond"
@@ -92,6 +94,25 @@ def allowed_by_config(config, target_umo: str) -> bool:
     return not settings.get("enable_id_white_list") or not allowlist or target_umo in allowlist
 
 
+def uses_local_runner(config) -> bool:
+    runner = config.get("agent_runner") or {}
+    return (runner.get("runner_type") or "local") == "local"
+
+
+async def session_allows_model(target_umo: str) -> bool:
+    from astrbot.core.star.session_llm_manager import SessionServiceManager
+
+    return bool(
+        await SessionServiceManager.is_session_enabled(target_umo)
+        and await SessionServiceManager.is_llm_enabled_for_session(target_umo)
+    )
+
+
+def cancellation_requested() -> bool:
+    task = asyncio.current_task()
+    return task is not None and bool(task.cancelling())
+
+
 async def review(context, handoff: Handoff, self_id: str) -> tuple[Decision | None, str]:
     # These framework services are isolated here so a runtime API change cannot
     # affect ordinary chat, scheduled wake-ups, or plugin loading.
@@ -101,7 +122,6 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[Decision | No
     from astrbot.core.pipeline.context import call_event_hook
     from astrbot.core.pipeline.process_stage.method.agent_sub_stages.internal import decoded_blocked
     from astrbot.core.platform.astr_message_event import event_context
-    from astrbot.core.star.session_llm_manager import SessionServiceManager
     from astrbot.core.star.session_plugin_manager import SessionPluginManager
     from astrbot.core.star.star_handler import EventType
 
@@ -136,10 +156,18 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[Decision | No
     event.send_streaming = discard_stream
     event.send_typing = discard_output
 
+    async def may_evaluate() -> bool:
+        umo = handoff.target_umo
+        return (
+            await session_allows_model(umo)
+            and not cancellation_requested()
+            and allowed_by_config(context.get_config(umo=umo), umo)
+        )
+
+    if not await may_evaluate():
+        return None, ""
     conf = context.get_config(umo=handoff.target_umo)
     settings = conf.get("provider_settings", {})
-    if not allowed_by_config(conf, handoff.target_umo) or not await SessionServiceManager.should_process_llm_request(event):
-        return None, ""
     plugins = conf.get("plugin_set", ["*"])
     event.plugins_name = [
         star.name for star in context.get_all_stars()
@@ -183,8 +211,7 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[Decision | No
             req.prompt = handoff.intent
             stopped = await call_event_hook(event, EventType.OnLLMRequestEvent, req)
             # The framework hook dispatcher can swallow cancellation.
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
+            if cancellation_requested():
                 raise asyncio.CancelledError
             if stopped or (memory_expected and not event.get_extra(MEMORY_READY)):
                 return None, ""
@@ -195,6 +222,8 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[Decision | No
             await built.reset_coro
         finally:
             built.reset_coro.close()
+        if event.is_stopped() or not await may_evaluate():
+            return None, ""
         runner = built.agent_runner
         runner.fallback_providers = [
             provider for provider in runner.fallback_providers

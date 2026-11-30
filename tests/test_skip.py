@@ -234,6 +234,7 @@ def test_model_output_of_standalone_placeholder_is_silent(tmp_path, marker):
     response = SimpleNamespace(role="assistant", completion_text=marker)
     run(plugin.rewrite_skip_turn(event, context, response))
     assert event.get_extra(skip.SUPPRESSED)
+    assert response.completion_text == "" and response.result_chain is None
     assert [m.role for m in context.messages] == ["system", "user"]
     assert plugin.store.query_actions()[0].action == "skip"
 

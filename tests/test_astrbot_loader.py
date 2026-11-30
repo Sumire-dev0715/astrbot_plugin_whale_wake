@@ -172,11 +172,11 @@ hook_event.set_extra(skip_module.SKIP_FLAG, True)
 asyncio.run(plugin.rewrite_skip_turn(hook_event, hook_context, None))
 
 
-async def delivery_probe(should_skip, streaming):
+async def delivery_probe(should_skip, streaming, *, fail=False, fail_send=False):
     from astrbot.core.astr_agent_run_util import run_agent
     from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
     from astrbot.core.message.message_event_result import MessageChain
-    from astrbot_plugin_whale_wake.core.silent_output import ENABLED
+    from astrbot_plugin_whale_wake.core.silent_output import ENABLED, ON_REPLY_SENT
 
     assert internal.run_agent is not run_agent or hasattr(run_agent, "__wrapped__")
     output = []
@@ -193,8 +193,14 @@ async def delivery_probe(should_skip, streaming):
         output.append(chain.get_plain_text())
 
     event.send = send
+    confirmed = []
+    event.set_extra(ON_REPLY_SENT, lambda: confirmed.append(True))
+
+    async def ignore_completion(*args):
+        pass
 
     class Runner:
+        agent_hooks = types.SimpleNamespace(on_agent_done=ignore_completion)
         run_context = types.SimpleNamespace(context=types.SimpleNamespace(event=event))
         finished = False
         def done(self):
@@ -209,6 +215,8 @@ async def delivery_probe(should_skip, streaming):
             yield types.SimpleNamespace(type="tool_call", data={"chain": MessageChain().message("工具状态")})
             assert output == []
             self.finished = True
+            if fail:
+                raise RuntimeError("terminal-test-error")
             if should_skip:
                 event.set_extra(skip_module.SUPPRESSED, True)
                 yield types.SimpleNamespace(type="aborted", data={})
@@ -224,14 +232,24 @@ async def delivery_probe(should_skip, streaming):
         if chain.chain:
             if not streaming:
                 assert event.get_result().chain == chain.chain
-            output.append(chain.get_plain_text())
+            if not streaming:
+                if fail_send:
+                    continue
+                await event.send(chain)
+            else:
+                output.append(chain.get_plain_text())
     assert event.send is send
+    if fail:
+        assert "terminal-test-error" in event.get_result().get_plain_text()
+    assert len(confirmed) == (0 if streaming or should_skip or fail_send else 1 if fail else 2)
     return output
 
 assert asyncio.run(delivery_probe(True, False)) == []
 assert asyncio.run(delivery_probe(True, True)) == []
 assert asyncio.run(delivery_probe(False, False)) == ["草稿", "工具状态", "正式回复"]
 assert asyncio.run(delivery_probe(False, True)) == ["草稿", "工具状态", "正式回复"]
+assert asyncio.run(delivery_probe(False, False, fail=True)) == ["草稿", "工具状态"]
+assert asyncio.run(delivery_probe(False, False, fail_send=True)) == ["工具状态"]
 
 ours = [
     handler
@@ -301,10 +319,12 @@ EXPECTED_HOOKS = [
     "gate_blocked",
     "inject_deferred_handoffs",
     "inject_private_guidance",
+    "prepare_wake_round",
     "queue_private_turn",
     "release_after_message",
     "remember_turn_start",
     "rewrite_skip_turn",
+    "settle_deferred_handoffs",
     "start_wake_runtime",
     "whale_block_contact",
     "whale_cancel_wakeup",

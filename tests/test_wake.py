@@ -33,11 +33,23 @@ def _use_clock(plugin, clock: FakeClock) -> None:
     plugin.wake_runtime.clock = clock
 
 
+def _complete_scheduled_reply(plugin, synthetic):
+    async def turn():
+        await plugin.gate_blocked(synthetic)
+        assert synthetic.get_extra("enable_streaming") is False
+        await plugin.remember_turn_start(synthetic, new_run_context()[0])
+        confirm = synthetic.get_extra("_whale_on_reply_sent")
+        confirm()
+        confirm()  # Multiple deliveries still count once per wake round.
+        await plugin.release_after_message(synthetic)
+
+    run(turn())
+
+
 def _round_replied_and_peer_answered(plugin, record) -> None:
     """模拟唤醒轮真的回了消息，对方随后也回了：连发计数清零。"""
     synthetic = wake_event(record)
-    run(plugin.remember_turn_start(synthetic, new_run_context()[0]))
-    run(plugin.release_after_message(synthetic))
+    _complete_scheduled_reply(plugin, synthetic)
     run(
         plugin.gate_blocked(
             FakeEvent(sender_id=synthetic.get_sender_id(), message_str="回你")
@@ -651,8 +663,7 @@ def test_scheduled_wake_reply_counts_toward_the_streak(tmp_path):
 
         assert len(star_tools.committed_events) == expected
         synthetic = wake_event(star_tools.committed_events[-1])
-        run(plugin.remember_turn_start(synthetic, new_run_context()[0]))
-        run(plugin.release_after_message(synthetic))
+        _complete_scheduled_reply(plugin, synthetic)
         assert plugin.store.get_send_streak("Bot-A", umo) == expected
 
     # 已经连发 2 条、对方没回：第 3 次到点不发起，只记一条行动
@@ -777,8 +788,7 @@ def test_wakes_due_together_do_not_exceed_the_streak(tmp_path):
     # 两条都发出回复以后：状态库计数 2、占位退干净，后续唤醒照样跳过
     for record in list(star_tools.committed_events):
         synthetic = wake_event(record)
-        run(plugin.remember_turn_start(synthetic, new_run_context()[0]))
-        run(plugin.release_after_message(synthetic))
+        _complete_scheduled_reply(plugin, synthetic)
     assert plugin.store.get_send_streak("Bot-A", umo) == 2
     assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 2
 
@@ -875,11 +885,13 @@ def test_skipped_round_releases_its_reservation(tmp_path):
     assert len(star_tools.committed_events) == 1
     synthetic = wake_event(star_tools.committed_events[0])
     context = new_run_context()[0]
-    run(plugin.remember_turn_start(synthetic, context))
-    assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 2  # 1 + 占位
+    async def turn():
+        await plugin.remember_turn_start(synthetic, context)
+        assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 2  # 1 + 占位
+        await plugin.whale_skip_reply(synthetic, "不想说")
+        await plugin.rewrite_skip_turn(synthetic, context, None)
 
-    run(plugin.whale_skip_reply(synthetic, "不想说"))
-    run(plugin.rewrite_skip_turn(synthetic, context, None))
+    run(turn())
 
     assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 1
     # 下一次到点还能发起（1 < 2），不会被上一轮的占位挡住

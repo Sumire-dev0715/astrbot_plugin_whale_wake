@@ -32,7 +32,7 @@ import sys
 import types
 
 from astrbot.core.config.default import DEFAULT_CONFIG
-from astrbot.core.message.components import Plain
+from astrbot.core.message.components import Image, Plain
 from astrbot.core.pipeline.process_stage.method.star_request import StarRequestSubStage
 from astrbot.core.pipeline.waking_check.stage import WakingCheckStage
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
@@ -111,13 +111,15 @@ for handler in star_handlers_registry.star_handlers_map.values():
         handler.handler = types.MethodType(handler.handler, plugin)
 
 
-def make_event(text, sender_id="123"):
+def make_event(text, sender_id="123", attachment=False):
     msg = AstrBotMessage()
     msg.self_id = "10000"
     msg.type = MessageType.FRIEND_MESSAGE
     msg.sender = MessageMember(user_id=sender_id, nickname="小林")
     msg.session_id = sender_id
     msg.message = [Plain(text)]
+    if attachment:
+        msg.message.append(Image(file="https://example.invalid/attachment.png"))
     msg.message_str = text
     msg.message_id = "1001"
     return Event(
@@ -143,8 +145,8 @@ ctx = types.SimpleNamespace(
 )
 
 
-async def run_event(text, sender_id):
-    event = make_event(text, sender_id)
+async def run_event(text, sender_id, attachment=False):
+    event = make_event(text, sender_id, attachment)
     waking = WakingCheckStage()
     await waking.initialize(ctx)
     await waking.process(event)
@@ -176,13 +178,14 @@ async def main():
     allowed_command = await run_event("/wake_probe", "456")
     plugin.wake_runtime.sleep(None, platform_id="Bot-A")
     wake_commands = [
-        await run_event(text, sender)
-        for text, sender in (
+        await run_event(*args)
+        for args in (
             ("wake", "999"),
             ("wake up", "999"),
             ("/wake up", "999"),
             ("/wake", "456"),  # 非管理员
             ("/wake", "123"),  # 拉黑的管理员
+            ("/wake", "999", True),  # 文字匹配，但消息带附件
             ("  /wake  ", "999"),
         )
     ]
@@ -273,8 +276,9 @@ def test_gate_runs_before_commands_and_empty_mention():
 
     commands = payload["wake_commands"]
     assert all(item["stopped"] for item in commands)
-    assert [item["sleeping"] for item in commands] == [True] * 5 + [False]
-    assert [item["unread"] for item in commands] == [1, 2, 3, 4, 4, 4]
+    assert [item["sleeping"] for item in commands] == [True] * 6 + [False]
+    assert [item["unread"] for item in commands] == [1, 2, 3, 4, 4, 5, 5]
+    assert commands[-2]["raw"] == "/wake"
     assert commands[0]["raw"] == commands[0]["rewritten"] == "wake"
     assert commands[2]["raw"] == "/wake up"
     assert commands[2]["rewritten"] == "wake up"

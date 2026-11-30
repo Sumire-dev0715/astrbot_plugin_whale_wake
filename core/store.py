@@ -23,6 +23,7 @@ import re
 import sqlite3
 import time
 import unicodedata
+import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -42,6 +43,7 @@ PEER_META_PREFIX = "peer:"
 MAX_DEFERRED_PER_TARGET = 3
 MAX_DEFERRED_TOTAL = 100
 DEFERRED_TTL_SECONDS = 24 * 60 * 60
+DEFERRED_LEASE_SECONDS = 10 * 60
 
 # 3.13.6 列出的全部动作。醒来、睡下、不回、约唤醒、取消唤醒、被唤醒、
 # 主动发消息、拉黑、解除拉黑都由对应路径写入。另加唤醒跳过：对方一直没回、
@@ -120,6 +122,23 @@ CREATE TABLE IF NOT EXISTS unread (
     first_at REAL NOT NULL,
     last_at REAL NOT NULL,
     PRIMARY KEY (platform_id, umo)
+);
+CREATE TABLE IF NOT EXISTS unread_arrivals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform_id TEXT NOT NULL,
+    umo TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_unread_arrivals_session
+    ON unread_arrivals (platform_id, umo, id);
+-- A pre-upgrade unread aggregate is a single arrival for snapshot purposes.
+INSERT INTO unread_arrivals (platform_id, umo, count, ts)
+SELECT platform_id, umo, count, first_at FROM unread
+WHERE NOT EXISTS (
+    SELECT 1 FROM unread_arrivals
+    WHERE unread_arrivals.platform_id = unread.platform_id
+      AND unread_arrivals.umo = unread.umo
 );
 CREATE TABLE IF NOT EXISTS blocks (
     platform_id TEXT NOT NULL,
@@ -203,6 +222,7 @@ class UnreadRecord:
     count: int
     first_at: float
     last_at: float
+    through_id: int
 
 
 def parse_time(value: str | int | float | None, *, end_of_day: bool = False) -> float | None:
@@ -328,6 +348,7 @@ class StateStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn:
             conn.executescript(_SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT value FROM meta WHERE key = 'schema_version'"
             ).fetchone()
@@ -348,6 +369,12 @@ class StateStore:
                         "请换回对应版本的插件；需要降级时先备份状态库，"
                         "不要直接删库。"
                     )
+            # Additive migration keeps existing deferred notes and their expiry.
+            columns = {column["name"] for column in conn.execute("PRAGMA table_info(deferred_handoffs)")}
+            if "claim_token" not in columns:
+                conn.execute("ALTER TABLE deferred_handoffs ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''")
+            if "claim_until" not in columns:
+                conn.execute("ALTER TABLE deferred_handoffs ADD COLUMN claim_until REAL NOT NULL DEFAULT 0")
             conn.commit()
 
     # -------------------------------------------------------- 行动记录
@@ -524,20 +551,36 @@ class StateStore:
             )
             return cursor.rowcount == 1
 
-    def take_handoffs(self, platform_id: str, target_umo: str) -> list[str]:
-        """Claim the target's current notes once, in FIFO order, in a write transaction."""
+    def claim_handoffs(self, platform_id: str, target_umo: str) -> tuple[str, list[str]]:
+        """Lease available notes in FIFO order. Only the claim holder can settle them."""
+        now = time.time()
+        token = uuid.uuid4().hex
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM deferred_handoffs WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "UPDATE deferred_handoffs SET claim_token = ?, claim_until = ? "
+                "WHERE platform_id = ? AND target_umo = ? AND claim_until <= ?",
+                (token, now + DEFERRED_LEASE_SECONDS, platform_id, target_umo, now),
+            )
+            rows = conn.execute(
+                "SELECT note FROM deferred_handoffs WHERE claim_token = ? ORDER BY id",
+                (token,),
+            ).fetchall()
+            return (token, [str(row["note"]) for row in rows]) if rows else ("", [])
+
+    def settle_handoffs(self, token: str, *, processed: bool) -> None:
+        """Acknowledge a successful turn, or make its surviving notes available again."""
+        if not token:
+            return
         with closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM deferred_handoffs WHERE expires_at <= ?", (time.time(),))
-            rows = conn.execute(
-                "SELECT note FROM deferred_handoffs WHERE platform_id = ? AND target_umo = ? ORDER BY id",
-                (platform_id, target_umo),
-            ).fetchall()
-            if rows:
+            if processed:
+                conn.execute("DELETE FROM deferred_handoffs WHERE claim_token = ?", (token,))
+            else:
                 conn.execute(
-                    "DELETE FROM deferred_handoffs WHERE platform_id = ? AND target_umo = ?",
-                    (platform_id, target_umo),
+                    "UPDATE deferred_handoffs SET claim_token = '', claim_until = 0 WHERE claim_token = ?",
+                    (token,),
                 )
-            return [str(row["note"]) for row in rows]
 
     # ---------------------------------------------------------- 待唤醒
 
@@ -663,7 +706,14 @@ class StateStore:
     ) -> None:
         """记一条未读；同一会话累加条数，``first_at`` 保持最早那条。"""
         moment = time.time() if ts is None else float(ts)
+        platform_id, umo = str(platform_id or ""), str(umo or "")
+        count = max(1, int(count))
         with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO unread_arrivals (platform_id, umo, count, ts) "
+                "VALUES (?, ?, ?, ?)",
+                (platform_id, umo, count, moment),
+            )
             conn.execute(
                 "INSERT INTO unread "
                 "(platform_id, umo, peer_name, count, first_at, last_at) "
@@ -673,21 +723,16 @@ class StateStore:
                 "last_at = excluded.last_at, "
                 "peer_name = CASE WHEN excluded.peer_name <> '' "
                 "THEN excluded.peer_name ELSE unread.peer_name END",
-                (
-                    str(platform_id or ""),
-                    str(umo or ""),
-                    str(peer_name or ""),
-                    max(1, int(count)),
-                    moment,
-                    moment,
-                ),
+                (platform_id, umo, str(peer_name or ""), count, moment, moment),
             )
             conn.commit()
 
     def list_unread(self, *, platform_id: str | None = None) -> list[UnreadRecord]:
         """列出有未读的会话，按最早未读时间从早到晚。"""
         sql = (
-            "SELECT platform_id, umo, peer_name, count, first_at, last_at "
+            "SELECT platform_id, umo, peer_name, count, first_at, last_at, "
+            "(SELECT MAX(id) FROM unread_arrivals "
+            "WHERE platform_id = unread.platform_id AND umo = unread.umo) AS through_id "
             "FROM unread WHERE 1 = 1"
         )
         params: list[str] = []
@@ -705,6 +750,7 @@ class StateStore:
                 count=int(row["count"]),
                 first_at=float(row["first_at"]),
                 last_at=float(row["last_at"]),
+                through_id=int(row["through_id"]),
             )
             for row in rows
         ]
@@ -712,7 +758,9 @@ class StateStore:
     def get_unread(self, platform_id: str, umo: str) -> UnreadRecord | None:
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT platform_id, umo, peer_name, count, first_at, last_at "
+                "SELECT platform_id, umo, peer_name, count, first_at, last_at, "
+                "(SELECT MAX(id) FROM unread_arrivals "
+                "WHERE platform_id = unread.platform_id AND umo = unread.umo) AS through_id "
                 "FROM unread WHERE platform_id = ? AND umo = ?",
                 (str(platform_id or ""), str(umo or "")),
             ).fetchone()
@@ -725,14 +773,58 @@ class StateStore:
             count=int(row["count"]),
             first_at=float(row["first_at"]),
             last_at=float(row["last_at"]),
+            through_id=int(row["through_id"]),
         )
 
-    def clear_unread(self, platform_id: str, umo: str) -> int:
+    def persist_manual_wake(
+        self, sleep_key: str, until_key: str, reminder: tuple[str, str],
+    ) -> None:
+        """Commit the wake transition and its pending reminder together."""
         with closing(self._connect()) as conn:
-            cursor = conn.execute(
-                "DELETE FROM unread WHERE platform_id = ? AND umo = ?",
-                (str(platform_id or ""), str(umo or "")),
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                ((sleep_key, "0"), (until_key, ""), reminder),
             )
+            conn.commit()
+
+    def ack_unread_snapshot(
+        self,
+        platform_id: str,
+        umo: str,
+        through_id: int | None,
+        *,
+        reminder: tuple[str, str] | None = None,
+    ) -> None:
+        """Acknowledge only arrivals and the exact reminder captured by a wake round."""
+        target = (platform_id, umo)
+        with closing(self._connect()) as conn:
+            if through_id is not None:
+                arrivals = conn.execute(
+                    "DELETE FROM unread_arrivals WHERE platform_id = ? AND umo = ? AND id <= ?",
+                    (*target, through_id),
+                )
+                if arrivals.rowcount:
+                    remaining = conn.execute(
+                        "SELECT SUM(count) AS count, MIN(ts) AS first_at "
+                        "FROM unread_arrivals WHERE platform_id = ? AND umo = ?",
+                        target,
+                    ).fetchone()
+                    if remaining["count"] is None:
+                        conn.execute("DELETE FROM unread WHERE platform_id = ? AND umo = ?", target)
+                    else:
+                        conn.execute(
+                            "UPDATE unread SET count = ?, first_at = ? WHERE platform_id = ? AND umo = ?",
+                            (remaining["count"], remaining["first_at"], *target),
+                        )
+            if reminder is not None:
+                conn.execute("DELETE FROM meta WHERE key = ? AND value = ?", reminder)
+            conn.commit()
+
+    def clear_unread(self, platform_id: str, umo: str) -> int:
+        target = (str(platform_id or ""), str(umo or ""))
+        with closing(self._connect()) as conn:
+            conn.execute("DELETE FROM unread_arrivals WHERE platform_id = ? AND umo = ?", target)
+            cursor = conn.execute("DELETE FROM unread WHERE platform_id = ? AND umo = ?", target)
             conn.commit()
             return cursor.rowcount
 

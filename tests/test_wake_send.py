@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from support import (
     make_plugin,
     run,
     star_tools,
+    store,
 )
 
 PLATFORM = "Bot-A"
@@ -665,6 +667,10 @@ def test_later_survives_restart_and_only_reaches_next_real_target_request(tmp_pa
         assert not _notes(await _target_request(plugin, target, gate=False))
         assert not _notes(await _target_request(plugin, _event("200")))
         assert "不能再发起" in await plugin.whale_handoff_to_chat(target, "123", "转发")
+        await plugin.settle_deferred_handoffs(
+            target, None, SimpleNamespace(role="assistant", completion_text="处理完了"),
+        )
+        assert not _notes(await _target_request(plugin, _event("200")))
 
     run(scenario())
     assert intent not in str(manager.history(_umo("200")))
@@ -752,3 +758,186 @@ def test_later_queue_limits_expiration_and_options(tmp_path):
 def test_review_accepts_only_explicit_plain_text_decisions(raw, attrs, allow_feedback, expected):
     response = SimpleNamespace(**{"role": "assistant", "completion_text": raw, **attrs})
     assert handoffs.accepted_decision(response, allow_feedback=allow_feedback) == expected
+
+
+@pytest.mark.parametrize("setting", ["is_session_enabled", "is_llm_enabled_for_session"])
+def test_central_handoff_policy_denies_evaluation_and_each_segment(tmp_path, monkeypatch, review_calls, setting):
+    from astrbot.core.star.session_llm_manager import SessionServiceManager
+
+    plugin, manager, context = _plugin(tmp_path, segmented={"enable": True, "interval": "0,0"})
+    _chat(manager, "200")
+    enabled = False
+
+    async def allowed(umo):
+        assert umo == _umo("200")
+        return enabled
+
+    monkeypatch.setattr(SessionServiceManager, setting, staticmethod(allowed))
+    run(_handoff_and_drain(plugin, _event(), "200", "不能评估"))
+    assert review_calls == []
+    assert context.sent_messages == []
+
+    enabled = True
+    original_send = context.send_message
+
+    async def send(session, chain):
+        nonlocal enabled
+        sent = await original_send(session, chain)
+        enabled = False
+        return sent
+
+    monkeypatch.setattr(context, "send_message", send)
+    run(_handoff_and_drain(plugin, _event(), "200", "第一段。第二段！"))
+    assert len(review_calls) == 1
+    assert context.sent_messages == [(_umo("200"), "第一段。")]
+    assert "第二段" not in str(manager.history(_umo("200")))
+    assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 1
+
+
+@pytest.mark.parametrize("mode", ["now", "later"])
+def test_terminate_closes_admission_before_pending_target_resolution(tmp_path, monkeypatch, review_calls, mode):
+    plugin, manager, context = _plugin(tmp_path)
+    _chat(manager, "200")
+    original_lookup = plugin._resolve_send_target
+
+    async def scenario():
+        resolving = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def lookup(*args):
+            resolving.set()
+            await resume.wait()
+            return await original_lookup(*args)
+
+        monkeypatch.setattr(plugin, "_resolve_send_target", lookup)
+        pending = asyncio.create_task(plugin.whale_handoff_to_chat(_event(), "200", "测试", mode=mode))
+        await resolving.wait()
+        await plugin.terminate()
+        assert "不能接收" in await plugin.whale_handoff_to_chat(_event(), "200", "测试", mode=mode)
+        resume.set()
+        assert "不能接收" in await pending
+
+    run(scenario())
+    assert plugin._handoff_tasks == set()
+    assert plugin.store.claim_handoffs(PLATFORM, _umo("200")) == ("", [])
+    assert plugin.store.query_actions() == []
+    assert context.sent_messages == []
+    assert review_calls == []
+
+
+@pytest.mark.parametrize("outcome", ["send", "skip"])
+def test_target_outcome_details_are_private_even_in_source_without_feedback(tmp_path, monkeypatch, outcome):
+    plugin, manager, _ = _plugin(tmp_path)
+    target_id = "58693475613"
+    target_name = "保密昵称"
+    reason = "目标会话内部私密原因"
+    _chat(manager, target_id)
+    plugin.store.remember_peer(PLATFORM, target_id, target_name)
+
+    async def review(context, handoff, self_id):
+        assert not handoff.allow_feedback
+        return handoffs.Decision("你好" if outcome == "send" else "", reason), "aiocqhttp"
+
+    monkeypatch.setattr(handoffs, "review", review)
+    run(_handoff_and_drain(plugin, _event(), target_id, "交接来意"))
+    action = store.ACTION_SEND if outcome == "send" else store.ACTION_HANDOFF_SKIPPED
+    record, = plugin.store.query_actions(action=action)
+    assert (record.reason, record.target, record.peer_name) == (reason, target_id, target_name)
+
+    async def scenario():
+        for sender_id in ("123", target_id, "999"):
+            event = _event(sender_id)
+            recent = plugin._recent_block(event)
+            listed = await plugin.whale_list_actions(event, limit=2)
+            assert record.label in recent and record.label in listed
+            # The queued call is distinct from the target's outcome.
+            for view in (recent, next(line for line in listed.splitlines() if record.label in line)):
+                assert reason not in view and target_id not in view and target_name not in view
+
+    run(scenario())
+
+
+def test_third_party_runner_parks_deferred_notes_until_local_runner_returns(tmp_path):
+    target = _umo("200")
+    config = {"agent_runner": {"runner_type": "dify"}}
+    plugin, manager, _ = _plugin(tmp_path, configs={target: config})
+    _chat(manager, "200")
+    run(_handoff_and_drain(plugin, _event(), "200", "以后再读", mode="later"))
+
+    async def scenario():
+        parked = _event("200")
+        assert not _notes(await _target_request(plugin, parked))
+        assert parked.get_extra(handoffs.DEFERRED_CLAIM) is None
+        config["agent_runner"]["runner_type"] = "local"
+        target_event = _event("200")
+        assert "以后再读" in _notes(await _target_request(plugin, target_event))[0]["text"]
+        await plugin.settle_deferred_handoffs(
+            target_event, None, SimpleNamespace(role="assistant", completion_text="处理完了"),
+        )
+        assert not _notes(await _target_request(plugin, _event("200")))
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("outcome", ["err", "empty", "aborted", "no_done_hook", "skip"])
+def test_deferred_claim_retries_unprocessed_turns_and_acknowledges_skip(tmp_path, outcome):
+    plugin, manager, _ = _plugin(tmp_path)
+    _chat(manager, "200")
+    run(_handoff_and_drain(plugin, _event(), "200", "待处理来意", mode="later"))
+
+    async def first_turn():
+        target = _event("200")
+        assert _notes(await _target_request(plugin, target))
+        if outcome == "no_done_hook":
+            return
+        response = SimpleNamespace(role="assistant", completion_text="")
+        if outcome == "err":
+            response.role, response.completion_text = "err", "provider error"
+        if outcome == "aborted":
+            target.set_extra("agent_stop_requested", True)
+            response.completion_text = "Output stopped."
+        if outcome == "skip":
+            assert await plugin.whale_skip_reply(target, "看完了") == "已记录"
+            response.completion_text = "Output stopped."
+        await plugin.settle_deferred_handoffs(target, None, response)
+
+    async def scenario():
+        await asyncio.create_task(first_turn())
+        await asyncio.sleep(0)  # Let the pipeline task's done callbacks run.
+        target = _event("200")
+        assert bool(_notes(await _target_request(plugin, target))) is (outcome != "skip")
+        await plugin.settle_deferred_handoffs(
+            target, None, SimpleNamespace(role="assistant", completion_text="处理完了"),
+        )
+        assert not _notes(await _target_request(plugin, _event("200")))
+
+    run(scenario())
+
+
+def test_legacy_deferred_queue_migrates_and_stale_claim_cannot_ack_retry(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    target = _umo("200")
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE deferred_handoffs (
+            id INTEGER PRIMARY KEY, platform_id TEXT NOT NULL, source_umo TEXT NOT NULL,
+            target_umo TEXT NOT NULL, note TEXT NOT NULL, expires_at REAL NOT NULL
+        )""")
+        conn.execute("INSERT INTO deferred_handoffs VALUES (?, ?, ?, ?, ?, ?)", (
+            1, PLATFORM, _umo("123"), target, "旧资料", time.time() + 60,
+        ))
+    db = store.StateStore(path)
+    db.init()
+    db.init()
+    stale, notes = db.claim_handoffs(PLATFORM, target)
+    assert notes == ["旧资料"]
+    assert db.claim_handoffs(PLATFORM, target) == ("", [])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE deferred_handoffs SET claim_until = 0")
+    retry, notes = db.claim_handoffs(PLATFORM, target)
+    assert retry != stale and notes == ["旧资料"]
+    db.settle_handoffs(stale, processed=True)
+    db.settle_handoffs(retry, processed=False)
+    final, notes = db.claim_handoffs(PLATFORM, target)
+    assert notes == ["旧资料"]
+    db.settle_handoffs(final, processed=True)
+    assert db.claim_handoffs(PLATFORM, target) == ("", [])

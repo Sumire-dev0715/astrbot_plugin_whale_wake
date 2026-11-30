@@ -30,7 +30,7 @@ import sys
 import types
 
 from astrbot.api import FunctionTool, ToolSet
-from astrbot.api.provider import ProviderRequest
+from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import StarTools
 from astrbot.core.agent.message import bind_checkpoint_messages, dump_messages_with_checkpoints
 from astrbot.core import astr_main_agent
@@ -191,6 +191,15 @@ async def main():
     assembled = await real_req.assemble_context()
     assert deferred_note in str(assembled)
     saved = dump_messages_with_checkpoints(bind_checkpoint_messages([assembled]))
+    await call_event_hook(
+        real, EventType.OnAgentDoneEvent, None,
+        LLMResponse(role="assistant", completion_text="已处理"),
+    )
+    next_event = ProbeEvent("下一条真实消息", forged_message, event.platform_meta, "123")
+    await plugin.gate_blocked(next_event)
+    next_req = ProviderRequest(prompt="下一条真实消息")
+    await call_event_hook(next_event, EventType.OnLLMRequestEvent, next_req)
+    assert deferred_note not in str(next_req.extra_user_content_parts)
     print(
         "WAKE_PIPELINE_JSON "
         + json.dumps(

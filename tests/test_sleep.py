@@ -320,6 +320,7 @@ def test_manual_wake_merges_invoker_unread_and_emits_once(tmp_path):
         await plugin.wake_runtime.retry_unread()
         assert len(star_tools.committed_events) == 1
         assert plugin.store.get_send_streak("Bot-A", admin.unified_msg_origin) == 0
+        assert len(plugin.store.query_actions(action="wake")) == 1
 
     run(scenario())
 
@@ -331,7 +332,6 @@ def test_manual_wake_retries_failed_enqueue_without_unread(tmp_path):
     _sleep(plugin)
     # Another bot being asleep must not stop this bot's retry.
     plugin.wake_runtime.sleep(None, platform_id="Bot-B")
-    commit = plugin.wake_runtime.deliver
     plugin.wake_runtime.deliver = lambda _: asyncio.sleep(0, result=False)
     admin = FakeEvent(sender_id="999", name="小王", admin=True, message_str="/wake")
     run(plugin.admin_wake(admin))
@@ -339,14 +339,86 @@ def test_manual_wake_retries_failed_enqueue_without_unread(tmp_path):
     assert star_tools.committed_events == []
     assert plugin.store.list_unread() == []
 
-    plugin.wake_runtime.deliver = commit
+    restarted = make_plugin(tmp_path)
+    restarted.wake_runtime.clock = clock
+
+    async def scenario():
+        await restarted.wake_runtime.start()
+        await restarted.wake_runtime.stop()
+        first, = star_tools.committed_events
+        assert restarted.wake_runtime.is_sleeping("Bot-B")
+        assert not restarted.wake_runtime.is_sleeping("Bot-A")
+        await restarted.wake_runtime.tick()
+        assert len(star_tools.committed_events) == 1
+
+        clock.advance(wake.UNREAD_RETRY_SECONDS)
+        await restarted.wake_runtime.tick()
+        _, retry = star_tools.committed_events
+        assert first.abm.message_str == retry.abm.message_str == "（系统提醒）小王把你从睡眠中叫醒了。"
+        stale_event = wake_event(first)
+        await restarted.prepare_wake_round(stale_event, FakeRequest())
+        assert stale_event.is_stopped()
+        await start_wake_rounds(restarted, [retry])
+
+        clock.advance(wake.UNREAD_RETRY_SECONDS)
+        await restarted.wake_runtime.tick()
+        assert len(star_tools.committed_events) == 2
+        assert len(restarted.store.query_actions(action="wake")) == 1
+
+    run(scenario())
+
+
+def test_wake_ack_preserves_unread_arriving_after_enqueue(tmp_path, monkeypatch):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock()
+    runtime = plugin.wake_runtime
+    runtime.clock = clock
+    admin = FakeEvent(sender_id="999", name="小王", admin=True, message_str="/wake")
+    target = (admin.get_platform_id(), admin.unified_msg_origin)
+    _sleep(plugin)
+    runtime.mark_unread(*target)
+    run(plugin.admin_wake(admin))
+    first, = star_tools.committed_events
+    assert first.abm.message_str.endswith("这里有 1 条未读。")
+    # A backfill already in progress can finish at the same clock instant.
+    runtime.mark_unread(*target)
+    clock.advance(1)
+    runtime.mark_unread(*target)
+
+    ack = plugin.store.ack_unread_snapshot
+
+    def ack_fails(*args, **kwargs):
+        raise RuntimeError("temporary write failure")
+
+    monkeypatch.setattr(plugin.store, "ack_unread_snapshot", ack_fails)
+    run(start_wake_rounds(plugin, [first]))
     clock.advance(wake.UNREAD_RETRY_SECONDS)
-    run(plugin.wake_runtime.tick())
-    clock.advance(wake.UNREAD_RETRY_SECONDS)
-    run(plugin.wake_runtime.tick())
-    committed, = star_tools.committed_events
-    assert committed.abm.message_str == "（系统提醒）小王把你从睡眠中叫醒了。"
-    assert plugin.wake_runtime.is_sleeping("Bot-B")
+    run(runtime.tick())
+    assert len(star_tools.committed_events) == 1
+    assert plugin.store.get_unread(*target).count == 3
+
+    monkeypatch.setattr(plugin.store, "ack_unread_snapshot", ack)
+    run(runtime.retry_unread())
+    pending = plugin.store.get_unread(*target)
+    assert (pending.count, pending.first_at, pending.last_at) == (2, 1_000_000, 1_000_001)
+    _, followup = star_tools.committed_events
+    assert followup.abm.message_str == "（系统提醒）你刚醒，这里有 2 条未读。"
+    run(start_wake_rounds(plugin, [first, followup]))
+    assert plugin.store.get_unread(*target) is None
+
+
+def test_awake_wake_command_is_silent_without_new_action_or_reminder(tmp_path):
+    plugin = make_plugin(tmp_path)
+    admin = FakeEvent(sender_id="999", name="小王", admin=True, message_str="/wake")
+    plugin.store.bump_send_streak("Bot-A", admin.unified_msg_origin)
+
+    run(plugin.gate_blocked(admin))
+    run(plugin.admin_wake(admin))
+
+    assert admin.is_stopped()
+    assert plugin.store.query_actions(action="wake") == []
+    assert star_tools.committed_events == []
+    assert plugin.store.get_send_streak("Bot-A", admin.unified_msg_origin) == 1
 
 
 def test_non_admin_wake_command_does_not_wake(tmp_path):

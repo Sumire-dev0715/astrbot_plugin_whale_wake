@@ -257,6 +257,20 @@ def _build_modules() -> None:
         core_mod = types.ModuleType("astrbot.core")
         core_mod.__path__ = []
         sys.modules["astrbot.core"] = core_mod
+    session_llm_mod = types.ModuleType("astrbot.core.star.session_llm_manager")
+
+    class SessionServiceManager:
+        @staticmethod
+        async def is_session_enabled(umo):
+            return True
+
+        @staticmethod
+        async def is_llm_enabled_for_session(umo):
+            return True
+
+    session_llm_mod.SessionServiceManager = SessionServiceManager
+    sys.modules.setdefault(session_llm_mod.__name__, session_llm_mod)
+
     utils_mod = sys.modules.get("astrbot.core.utils")
     if utils_mod is None:
         utils_mod = types.ModuleType("astrbot.core.utils")

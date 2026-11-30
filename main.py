@@ -103,6 +103,7 @@ DEFAULT_WAKE_COMMAND = "/wake"
 WAKE_MESSAGE_PREFIX = "whale-wake:"
 # 合成唤醒在 on_agent_begin 时把类型记在事件上，发完消息据此决定是否记连发
 WAKE_KIND_EXTRA = "_whale_wake_round_kind"
+WAKE_RESERVATION_EXTRA = "_whale_wake_reservation"
 # 内置的主动消息工具：WebUI 关不掉，由 on_llm_request 从这一轮的工具集里摘掉
 BUILTIN_SEND_TOOL = "send_message_to_user"
 # 门卫要比 AstrBot 内置的空 mention 处理器（maxsize - 1）更早
@@ -196,9 +197,14 @@ class WhaleWakePlugin(Star):
         self._wake_round_order: deque[str] = deque(maxlen=WAKE_ROUND_HISTORY)
         self._warned_llm_off: set[str] = set()
         self._handoff_tasks: set[asyncio.Task] = set()
+        self._handoff_closed = False
 
     async def terminate(self):
         """卸载/重载时收掉定时任务、摘掉管理页路由、强制放掉旧锁。"""
+        self._handoff_closed = True
+        tasks = tuple(self._handoff_tasks)
+        for task in tasks:
+            task.cancel()
         dashboard = getattr(self, "dashboard", None)
         if dashboard is not None:
             dashboard.unregister()
@@ -208,9 +214,6 @@ class WhaleWakePlugin(Star):
             start_task.cancel()
             await asyncio.gather(start_task, return_exceptions=True)
         await self.wake_runtime.stop()
-        tasks = tuple(self._handoff_tasks)
-        for task in tasks:
-            task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.turn_lock.close()
@@ -356,7 +359,14 @@ class WhaleWakePlugin(Star):
             event.stop_event()
             return
         if own_wake:
+            wake_round = self._pending_wake_round(event)
+            if wake_round is not None and wake_round.kind == ROUND_SCHEDULED:
+                # The streaming response stage skips delivery bookkeeping.
+                event.set_extra("enable_streaming", False)
             self._track_sleep_turn(event)
+            return
+        if self._is_admin(event) and self._is_wake_command(event):
+            # 指令不是普通私聊，不应记未读或影响睡眠申请与连发计数。
             return
         self.wake_runtime.sleep_requests.user_message(
             event.get_platform_id(), event.unified_msg_origin
@@ -373,9 +383,6 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + "清零连发计数失败")
         if not self.wake_runtime.is_sleeping(event.get_platform_id()):
             event.set_extra(handoffs.REAL_TURN, id(event))
-            return
-        if self._is_admin(event) and self._is_wake_command(event):
-            # 唤醒指令要留给 admin_wake，不能被当成未读吞掉
             return
         if await self._backfill_sleeping_message(event):
             event.stop_event()
@@ -462,6 +469,10 @@ class WhaleWakePlugin(Star):
         self._wake_rounds[message_id] = wake_round
         self._wake_round_order.append(message_id)
 
+    def _pending_wake_round(self, event: AstrMessageEvent) -> WakeRound | None:
+        message_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
+        return self._wake_rounds.get(message_id)
+
     def _pop_wake_round(self, event: AstrMessageEvent) -> WakeRound | None:
         message_obj = getattr(event, "message_obj", None)
         message_id = str(getattr(message_obj, "message_id", "") or "")
@@ -510,32 +521,26 @@ class WhaleWakePlugin(Star):
 
     @filter.after_message_sent()
     async def release_after_message(self, event: AstrMessageEvent):
-        """消息发出后记连发、放掉全局锁；本轮 agent 还没跑完时不动。"""
-        self._count_scheduled_wake_reply(event)
+        """普通回合发完回复后释放排队锁。"""
         self.turn_lock.release_if_agent_done()
 
     def _count_scheduled_wake_reply(self, event: AstrMessageEvent) -> None:
-        """自我唤醒那一轮在原会话里真的发出了回复：连发计数 +1（3.13.6）。
-
-        只算 ``whale_schedule_wakeup`` 到点的那一轮；睡醒回未读是对方发过消息后的
-        回应，门卫已经把计数清零，那一轮不计数。``whale_skip_reply``、空回复等
-        没有发出内容的情况不会走到 ``after_message_sent``，自然也不计数。
-
-        发起这一轮时已经占了一个连发名额（``reserve_proactive``），这里把
-        它转成真实计数：从发起到发出之间别的唤醒看到的是「已发」的条数。
-        """
-        if event.get_extra(WAKE_KIND_EXTRA) != ROUND_SCHEDULED:
+        """定时回合第一次成功发送模型正文，确认这一轮的连发名额。"""
+        token = event.get_extra(WAKE_RESERVATION_EXTRA)
+        if token is None:
             return
+        event.set_extra(WAKE_RESERVATION_EXTRA, None)
         self.wake_runtime.confirm_proactive(
-            event.get_platform_id(), event.unified_msg_origin
+            event.get_platform_id(), event.unified_msg_origin, token=token
         )
 
     def _release_scheduled_reservation(self, event: AstrMessageEvent) -> None:
-        """这一轮不会发消息：把自我唤醒占的连发名额退掉。"""
-        if event.get_extra(WAKE_KIND_EXTRA) != ROUND_SCHEDULED:
+        token = event.get_extra(WAKE_RESERVATION_EXTRA)
+        if token is None:
             return
+        event.set_extra(WAKE_RESERVATION_EXTRA, None)
         self.wake_runtime.release_proactive(
-            event.get_platform_id(), event.unified_msg_origin
+            event.get_platform_id(), event.unified_msg_origin, token=token
         )
 
     # ===================================================== 提示词与工具
@@ -578,7 +583,7 @@ class WhaleWakePlugin(Star):
     @filter.on_llm_request(priority=-sys.maxsize)
     async def inject_deferred_handoffs(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """Attach deferred notes after the usual request hooks, including memory retrieval."""
-        if not self._is_private_user_event(event) or event.is_stopped():
+        if self._handoff_closed or not self._is_private_user_event(event) or event.is_stopped():
             return
         platform_id = event.get_platform_id()
         target_umo = event.unified_msg_origin
@@ -592,9 +597,17 @@ class WhaleWakePlugin(Star):
         ):
             return
         try:
-            if not self._handoff_endpoint_allowed(platform_id, target_umo, str(event.get_sender_id())):
+            if not await handoffs.session_allows_model(target_umo):
                 return
-            notes = self.store.take_handoffs(platform_id, target_umo)
+            if (
+                self._handoff_closed or handoffs.cancellation_requested() or event.is_stopped()
+                or event.get_extra(handoffs.DEFERRED_SEEN)
+                or self.wake_runtime.is_sleeping(platform_id)
+                or not handoffs.uses_local_runner(self.context.get_config(umo=target_umo))
+                or not self._handoff_endpoint_allowed(platform_id, target_umo, str(event.get_sender_id()))
+            ):
+                return
+            token, notes = self.store.claim_handoffs(platform_id, target_umo)
         except Exception:  # noqa: BLE001 - the real chat can still run without the notes
             logger.warning(LOG_PREFIX + "读取待交接资料失败")
             return
@@ -602,6 +615,10 @@ class WhaleWakePlugin(Star):
         if not notes:
             return
         event.set_extra(handoffs.DEFERRED_ACTIVE, True)
+        event.set_extra(handoffs.DEFERRED_CLAIM, token)
+        if task := asyncio.current_task():
+            # A later request hook can stop the pipeline before on_agent_done.
+            task.add_done_callback(lambda _: self._finish_deferred_claim(event, token, processed=False))
         self._attach_temp_part(
             req,
             f"{prompts.DEFERRED_MARKER}\n{json.dumps(notes, ensure_ascii=False)}",
@@ -613,6 +630,38 @@ class WhaleWakePlugin(Star):
         tool_set = getattr(req, "func_tool", None)
         skip_tool = tool_set.get_tool("whale_skip_reply") if tool_set is not None else None
         req.func_tool = ToolSet(tools=[skip_tool]) if skip_tool is not None else None
+
+    @filter.on_agent_done(priority=sys.maxsize)
+    async def settle_deferred_handoffs(self, event: AstrMessageEvent, run_context, llm_response: LLMResponse):
+        """Settle before the skip hook can clear the response content."""
+        token = event.get_extra(handoffs.DEFERRED_CLAIM)
+        if not token or event.get_extra(handoffs.REAL_TURN) != id(event):
+            return
+        processed = (
+            not event.is_stopped()
+            and not handoffs.cancellation_requested()
+            and getattr(llm_response, "role", None) == "assistant"
+            and (
+                event.get_extra(handoffs.DEFERRED_SKIP) == token
+                or (
+                    not event.get_extra("agent_stop_requested")
+                    and not event.get_extra("agent_user_aborted")
+                    and not getattr(llm_response, "tools_call_name", None)
+                    and self._response_has_content(llm_response)
+                )
+            )
+        )
+        self._finish_deferred_claim(event, token, processed=bool(processed))
+
+    def _finish_deferred_claim(self, event: AstrMessageEvent, token: str, *, processed: bool) -> None:
+        if event.get_extra(handoffs.DEFERRED_CLAIM) != token:
+            return
+        try:
+            self.store.settle_handoffs(token, processed=processed)
+        except Exception:  # noqa: BLE001 - an unsettled claim becomes available after its lease
+            logger.warning(LOG_PREFIX + "更新待交接资料失败")
+        finally:
+            event.set_extra(handoffs.DEFERRED_CLAIM, None)
 
     @staticmethod
     def _strip_builtin_send_tool(req: ProviderRequest) -> None:
@@ -658,7 +707,9 @@ class WhaleWakePlugin(Star):
 
     @staticmethod
     def _action_for_chat(record: ActionRecord, umo: str) -> ActionRecord:
-        """管理员唤醒的详情只给发指令的会话，管理页仍保留完整记录。"""
+        """Keep cross-chat handoff outcomes private, even in the originating chat."""
+        if record.action in (ACTION_SEND, ACTION_HANDOFF_SKIPPED):
+            return replace(record, umo="", peer_name="", target="", reason="")
         if (
             record.action == ACTION_WAKE
             and record.reason == MANUAL_WAKE_REASON
@@ -692,6 +743,15 @@ class WhaleWakePlugin(Star):
         parts.append({"type": "text", "text": block, "_no_save": True})
         req.extra_user_content_parts = parts
 
+    @filter.on_llm_request(priority=-sys.maxsize)
+    async def prepare_wake_round(self, event: AstrMessageEvent, req: ProviderRequest):
+        """Only the current queued wake attempt may enter the model."""
+        if event.is_stopped() or not self._is_own_wake(event):
+            return
+        wake_round = self._pending_wake_round(event)
+        if wake_round is None or not self.wake_runtime.prepare_round(wake_round):
+            event.stop_event()
+
     @filter.on_agent_begin()
     async def remember_turn_start(self, event: AstrMessageEvent, run_context):
         """记下本轮开始的位置；合成唤醒真的进 agent 了，未读这时才算送达。"""
@@ -702,7 +762,15 @@ class WhaleWakePlugin(Star):
             # 到点的自我唤醒在原会话里发出回复后要记连发；类型留给
             # release_after_message 判断（回未读的那一轮不算）
             event.set_extra(WAKE_KIND_EXTRA, wake_round.kind)
-            await self.wake_runtime.round_started(wake_round)
+            if wake_round.kind == ROUND_SCHEDULED:
+                event.set_extra(WAKE_RESERVATION_EXTRA, wake_round)
+                event.set_extra(
+                    silent_output.ON_REPLY_SENT, lambda: self._count_scheduled_wake_reply(event)
+                )
+                if task := asyncio.current_task():
+                    task.add_done_callback(lambda _: self._release_scheduled_reservation(event))
+            if not event.is_stopped():
+                await self.wake_runtime.round_started(wake_round)
         event.set_extra(skip_runtime.SUPPRESSED, False)
         event.set_extra(skip_runtime.SKIP_BEGIN, skip_runtime.mark_begin(run_context))
 
@@ -724,6 +792,13 @@ class WhaleWakePlugin(Star):
         try:
             if silent:
                 event.set_extra(skip_runtime.SUPPRESSED, True)
+                if llm_response is not None:
+                    # AstrBot builds STREAMING_FINISH from the final response.
+                    llm_response.result_chain = None
+                    llm_response.completion_text = ""
+                    if hasattr(llm_response, "reasoning_content"):
+                        llm_response.reasoning_content = None
+                    event.set_extra("_llm_reasoning_content", None)
                 begin = event.get_extra(skip_runtime.SKIP_BEGIN)
                 if skip_runtime.apply(run_context, begin) == skip_runtime.OUTCOME_UNAVAILABLE:
                     logger.warning(LOG_PREFIX + "没能定位不回的会话历史边界")
@@ -764,6 +839,8 @@ class WhaleWakePlugin(Star):
         # J0：这个标记让工具循环在下一个停止检查点结束，不再调用模型
         event.set_extra("agent_stop_requested", True)
         self._record(ACTION_SKIP, event, reason=reason)
+        if token := event.get_extra(handoffs.DEFERRED_CLAIM):
+            event.set_extra(handoffs.DEFERRED_SKIP, token)
         return "已记录"
 
     @filter.llm_tool(name="whale_block_contact")
@@ -864,6 +941,8 @@ class WhaleWakePlugin(Star):
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
+        if self._handoff_closed or event.is_stopped() or handoffs.cancellation_requested():
+            return "暂时不能接收交接。"
         if event.get_extra(handoffs.EVENT_EXTRA) or event.get_extra(handoffs.DEFERRED_ACTIVE):
             return "处理交接的回合不能再发起交接。"
         if mode not in ("now", "later") or not isinstance(reply_to_source, bool):
@@ -879,6 +958,8 @@ class WhaleWakePlugin(Star):
         if source_umo != f"{platform_id}:FriendMessage:{source_id}":
             return OUT_OF_SCOPE
         sender_id, peer_name, error = await self._resolve_send_target(platform_id, target)
+        if self._handoff_closed or event.is_stopped() or handoffs.cancellation_requested():
+            return "暂时不能接收交接。"
         if error:
             return error
         target_umo = f"{platform_id}:FriendMessage:{sender_id}"
@@ -918,6 +999,8 @@ class WhaleWakePlugin(Star):
         return handoffs.allowed_by_config(config, umo) and not self.store.is_blocked(platform_id, sender_id)
 
     def _handoff_blocked(self, handoff: handoffs.Handoff) -> bool:
+        if self._handoff_closed or handoffs.cancellation_requested():
+            return True
         platform_id = handoff.platform_id
         source_id = handoff.source_umo.removeprefix(f"{platform_id}:FriendMessage:")
         try:
@@ -926,6 +1009,13 @@ class WhaleWakePlugin(Star):
             )
         except Exception:  # noqa: BLE001 - could not confirm delivery permissions
             return True
+
+    async def _handoff_may_review_or_send(self, handoff: handoffs.Handoff) -> bool:
+        return (
+            not self._handoff_blocked(handoff)
+            and await handoffs.session_allows_model(handoff.target_umo)
+            and not self._handoff_blocked(handoff)
+        )
 
     async def _review_handoff(self, handoff: handoffs.Handoff) -> None:
         platform_id, target_umo = handoff.platform_id, handoff.target_umo
@@ -942,19 +1032,23 @@ class WhaleWakePlugin(Star):
                     return
                 deadline = asyncio.timeout(HANDOFF_REVIEW_TIMEOUT)
                 async with deadline:
+                    if not await self._handoff_may_review_or_send(handoff):
+                        return
                     decision, platform_name = await handoffs.review(
                         self.context, handoff, self._self_id_for(platform_id)
                     )
                 if decision is None or deadline.expired():
                     return
-                if await manager.get_curr_conversation_id(target_umo) != cid or self._handoff_blocked(handoff):
+                if await manager.get_curr_conversation_id(target_umo) != cid:
                     return
                 if decision.message:
                     await self._publish_handoff(handoff, cid, decision, platform_name)
-                else:
+                elif await self._handoff_may_review_or_send(handoff):
                     self._record_handoff_outcome(ACTION_HANDOFF_SKIPPED, handoff, decision.reason)
+                else:
+                    return
                 if handoff.allow_feedback and decision.feedback:
-                    self._defer_handoff_feedback(handoff, decision.feedback)
+                    await self._defer_handoff_feedback(handoff, decision.feedback)
         except TimeoutError:
             logger.warning(LOG_PREFIX + "目标会话交接超时")
         except Exception as exc:  # noqa: BLE001 - review errors stay local
@@ -962,12 +1056,12 @@ class WhaleWakePlugin(Star):
         finally:
             self.turn_lock.release_current()
 
-    def _defer_handoff_feedback(self, handoff: handoffs.Handoff, feedback: str) -> None:
+    async def _defer_handoff_feedback(self, handoff: handoffs.Handoff, feedback: str) -> None:
         platform_id = handoff.platform_id
         source_id = handoff.source_umo.removeprefix(f"{platform_id}:FriendMessage:")
         try:
             if (
-                not self._handoff_blocked(handoff)
+                await self._handoff_may_review_or_send(handoff)
                 and self._handoff_endpoint_allowed(platform_id, handoff.source_umo, source_id)
             ):
                 self.store.queue_handoff(platform_id, handoff.target_umo, handoff.source_umo, feedback)
@@ -992,15 +1086,16 @@ class WhaleWakePlugin(Star):
                 self.wake_runtime.confirm_proactive(platform_id, target_umo, token=handoff)
             sent.append(text)
 
+        async def may_send() -> bool:
+            return await self._handoff_may_review_or_send(handoff) and (
+                bool(sent) or self.store.get_send_streak(platform_id, target_umo) < MAX_UNANSWERED_SENDS
+            )
+
         try:
             async with asyncio.timeout(HANDOFF_REVIEW_TIMEOUT):
                 await self._send_segments(
                     target_umo, self._planned_segments(target_umo, decision.message, platform_name),
-                    on_sent=record_segment,
-                    may_send=lambda: not self._handoff_blocked(handoff) and (
-                        bool(sent) or self.store.get_send_streak(platform_id, target_umo)
-                        < MAX_UNANSWERED_SENDS
-                    ),
+                    on_sent=record_segment, may_send=may_send,
                 )
         finally:
             if sent:
@@ -1405,7 +1500,7 @@ class WhaleWakePlugin(Star):
         for text, delay in segments:
             if delay > 0:
                 await asyncio.sleep(delay)
-            if may_send is not None and not may_send():
+            if may_send is not None and not await may_send():
                 break
             try:
                 ok = await self.context.send_message(
@@ -1498,12 +1593,16 @@ class WhaleWakePlugin(Star):
         return str(getattr(event, "role", "") or "") == "admin"
 
     def _is_wake_command(self, event: AstrMessageEvent) -> bool:
-        """按原始消息精确匹配。WakingCheckStage 会改写事件上的 message_str。"""
+        """按原始纯文本消息精确匹配，排除带附件或引用的消息。"""
         text = getattr(getattr(event, "message_obj", None), "message_str", None)
         configured = str(self._cfg("wake_command", DEFAULT_WAKE_COMMAND) or "")
-        return isinstance(text, str) and text.strip() == (
-            configured.strip() or DEFAULT_WAKE_COMMAND
-        )
+        if not isinstance(text, str) or text.strip() != (configured.strip() or DEFAULT_WAKE_COMMAND):
+            return False
+        for component in event.get_messages() or []:
+            kind = getattr(component, "type", "")
+            if not isinstance(component, Plain) and getattr(kind, "value", kind) != "Plain":
+                return False
+        return True
 
     def _record(
         self,
