@@ -43,13 +43,17 @@ class Handoff:
     turn: int = 0
 
 
-def thread_wake_text(handoff: Handoff, reply: str) -> str:
-    """A 端收到的合成唤醒正文：B 回了就带上回传内容，没回就说没有回应。"""
+def thread_wake_text(handoff: Handoff, reply: str, turn: int | None = None) -> str:
+    """A 端收到的合成唤醒正文：B 回了就带上回传内容，没回就说没有回应。
+
+    ``turn`` 是 B 这条回传在线程里的轮次；不传时按 A 的下一轮算。
+    """
     if reply:
         name = handoff.peer_name or "对方"
+        round_no = handoff.turn + 1 if turn is None else turn
         return (
             f"（系统提醒）你发出的递话，{name}回传了：{reply}。"
-            f"线程 ID：{handoff.thread_id}，当前第 {handoff.turn} 轮。"
+            f"线程 ID：{handoff.thread_id}，当前第 {round_no} 轮。"
         )
     return f"（系统提醒）你发出的递话，对方没有回应。线程 ID：{handoff.thread_id}。"
 
@@ -72,6 +76,24 @@ def reply_tool(callback) -> FunctionTool:
                 "intent": {"type": "string", "description": "仅来源可知的反馈，最多 300 字"},
             },
             "required": ["reply_to_handoff", "intent"],
+            "additionalProperties": False,
+        },
+        handler=callback,
+    )
+
+
+def thread_reply_tool(callback) -> FunctionTool:
+    """Expose only the thread-reply operation during a wait_for_reply review."""
+    return FunctionTool(
+        name=TOOL_NAME,
+        description="可选：把回传写进当前递话线程，并触发来源的下一轮。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "thread_id": {"type": "string", "description": "当前递话线程 ID"},
+                "intent": {"type": "string", "description": "给来源的回传，最多 300 字"},
+            },
+            "required": ["intent"],
             "additionalProperties": False,
         },
         handler=callback,
@@ -185,8 +207,36 @@ def cancellation_requested() -> bool:
     return task is not None and bool(task.cancelling())
 
 
+def prepare_review_request(
+    req, handoff: Handoff, *, reply_id: str = "", callback=None, thread_history: str = "",
+) -> tuple[bool, bool]:
+    """把评估 payload、回传工具和线程历史放进请求。
+
+    返回 ``(allow_feedback, allow_thread_reply)``，供调用方决定提示文案。
+    回执通道与线程回传通道互斥；没有回调时不暴露任何工具。
+    """
+    payload = {"handoff_intent": handoff.intent}
+    allow_feedback = bool(reply_id and callback is not None)
+    allow_thread_reply = bool(
+        handoff.wait_for_reply and handoff.thread_id and callback is not None
+    )
+    if allow_feedback:
+        payload["reply_to_handoff"] = reply_id
+        req.func_tool = ToolSet(tools=[reply_tool(callback)])
+    elif allow_thread_reply:
+        payload["thread_id"] = handoff.thread_id
+        req.func_tool = ToolSet(tools=[thread_reply_tool(callback)])
+    req.prompt = json.dumps(payload, ensure_ascii=False)
+    if thread_history:
+        parts = list(getattr(req, "extra_user_content_parts", None) or [])
+        parts.append({"type": "text", "text": thread_history, "_no_save": True})
+        req.extra_user_content_parts = parts
+    return allow_feedback, allow_thread_reply
+
+
 async def review(
     context, handoff: Handoff, self_id: str, *, reply_id: str = "", callback=None,
+    thread_history: str = "",
 ) -> tuple[Decision | None, str]:
     # These framework services are isolated here so a runtime API change cannot
     # affect ordinary chat, scheduled wake-ups, or plugin loading.
@@ -290,14 +340,14 @@ async def review(
             if stopped or (memory_expected and not event.get_extra(MEMORY_READY)):
                 return None, ""
             req.func_tool = None
-            payload = {"handoff_intent": handoff.intent}
-            if reply_id and callback is not None:
-                payload["reply_to_handoff"] = reply_id
+            allow_feedback, allow_thread_reply = prepare_review_request(
+                req, handoff, reply_id=reply_id, callback=callback,
+                thread_history=thread_history,
+            )
+            if allow_feedback:
                 event.set_extra(REPLY_IDS, frozenset({reply_id}))
-                req.func_tool = ToolSet(tools=[reply_tool(callback)])
-            req.prompt = json.dumps(payload, ensure_ascii=False)
             guidance = prompts.review_guidance(
-                allow_feedback=bool(req.func_tool), wait_for_reply=handoff.wait_for_reply,
+                allow_feedback=allow_feedback, wait_for_reply=allow_thread_reply,
             )
             req.system_prompt = f"{req.system_prompt}\n\n{guidance}"
             await built.reset_coro

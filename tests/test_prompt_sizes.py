@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from scripts import prompt_sizes
-from support import FakeEvent, FakeRequest, PluginClass, make_plugin, prompts, run, store
+from support import FakeEvent, FakeRequest, PluginClass, astrbot_stub, make_plugin, prompts, run, store
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -37,9 +37,22 @@ def test_collect_sizes_has_required_fields():
     assert sizes["within_limit"] is True
     assert sizes["total"] <= 1200
     assert sizes["limit"] == 1200
-    assert sizes["review_guidance"] == len(prompts.review_guidance(allow_feedback=True)) > 0
+    assert sizes["review_guidance"] == max(
+        len(prompts.review_guidance(allow_feedback=True)),
+        len(prompts.review_guidance(wait_for_reply=True)),
+    ) > 0
     assert sizes["review_guidance"] < sizes["review_total"] <= sizes["review_limit"] == 400
     assert sizes["review_within_limit"] is True
+    # 回执与线程回传互斥，两种通道各自的最坏组合都要装进 400 字。
+    handoff = astrbot_stub.import_core("handoff")
+    for guidance, tool in (
+        (prompts.review_guidance(allow_feedback=True), handoff.reply_tool(None)),
+        (prompts.review_guidance(wait_for_reply=True), handoff.thread_reply_tool(None)),
+    ):
+        tool_size = len(tool.name) + len(tool.description) + sum(
+            len(prop["description"]) for prop in tool.parameters["properties"].values()
+        )
+        assert len(guidance) + tool_size <= sizes["review_limit"]
 
 
 def test_prompt_budget_includes_optional_reason_for_all_tools():

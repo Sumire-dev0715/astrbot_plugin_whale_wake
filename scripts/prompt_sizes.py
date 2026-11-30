@@ -129,13 +129,19 @@ def collect_sizes(*, plugin_cls=None) -> dict:
     prompts = astrbot_stub.import_core("prompts")
 
     guidance = len(prompts.guidance())
-    review_guidance = len(prompts.review_guidance(allow_feedback=True))
     handoff = astrbot_stub.import_core("handoff")
-    callback = handoff.reply_tool(None)
-    callback_size = len(callback.name) + len(callback.description) + sum(
-        len(prop["description"]) for prop in callback.parameters["properties"].values()
-    )
-    review_total = review_guidance + callback_size
+
+    def review_tool_size(tool) -> int:
+        return len(tool.name) + len(tool.description) + sum(
+            len(prop["description"]) for prop in tool.parameters["properties"].values()
+        )
+
+    feedback_guidance = len(prompts.review_guidance(allow_feedback=True))
+    wait_guidance = len(prompts.review_guidance(wait_for_reply=True))
+    # 两种回传通道互斥：回执工具与线程回传工具各测一半，取较大的组合。
+    feedback_total = feedback_guidance + review_tool_size(handoff.reply_tool(None))
+    wait_total = wait_guidance + review_tool_size(handoff.thread_reply_tool(None))
+    review_total = max(feedback_total, wait_total)
     recent = len(worst_case_recent())
     tools = _tool_docs(plugin_cls)
     tool_total = sum(sum(item.values()) for item in tools.values())
@@ -148,7 +154,7 @@ def collect_sizes(*, plugin_cls=None) -> dict:
         "total": total,
         "within_limit": total <= LIMIT,
         "limit": LIMIT,
-        "review_guidance": review_guidance,
+        "review_guidance": max(feedback_guidance, wait_guidance),
         "review_total": review_total,
         "review_within_limit": review_total <= REVIEW_LIMIT,
         "review_limit": REVIEW_LIMIT,

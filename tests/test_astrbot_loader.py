@@ -417,8 +417,11 @@ def test_astrbot_loads_plugin_and_registers_eight_tools():
     assert {name: spec["type"] for name, spec in properties.items()} == {
         "target": "string", "intent": "string", "reason": "string",
         "mode": "string", "reply_to_source": "boolean", "reply_to_handoff": "string",
+        "wait_for_reply": "boolean", "thread_id": "string",
     }
-    for optional in ("mode", "reply_to_source", "reply_to_handoff"):
+    for optional in (
+        "mode", "reply_to_source", "reply_to_handoff", "wait_for_reply", "thread_id",
+    ):
         assert optional not in parameters["whale_handoff_to_chat"].get("required", [])
     assert "ASCII 数字 0–9" in properties["target"]["description"]
     assert payload["loaded"] is True

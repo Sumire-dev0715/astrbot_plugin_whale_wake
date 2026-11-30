@@ -292,8 +292,11 @@ class StubMessage:
 class FakeRequest:
     def __init__(self, system_prompt: str = "", func_tool=None):
         self.system_prompt = system_prompt
+        self.prompt: str | None = ""
         self.extra_user_content_parts: list = []
         self.func_tool = func_tool
+        # ProviderRequest 的 OpenAI 格式上下文；线程唤醒靠它放不存历史的提醒。
+        self.contexts: list = []
 
 
 def make_plugin(tmp_path: Path, *, context=None, **config) -> PluginClass:

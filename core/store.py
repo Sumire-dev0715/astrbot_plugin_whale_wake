@@ -53,6 +53,8 @@ DEFERRED_TTL_SECONDS = 24 * 60 * 60
 DEFERRED_LEASE_SECONDS = 10 * 60
 # 递话线程与待交接同样保留 24 小时（PLAN 3.14.1）
 THREAD_TTL_SECONDS = DEFERRED_TTL_SECONDS
+# 全局线程消息上限；超出后不再新建线程，已有线程照常续传
+MAX_THREAD_MESSAGES = 500
 
 # 插件配置的默认值与允许范围（PLAN 3.14）。配置页把鲸醒的设置收在
 # 「鲸醒」分组下，读取时也认顶层同名键。

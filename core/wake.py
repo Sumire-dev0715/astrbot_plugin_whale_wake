@@ -334,9 +334,12 @@ class WakeRuntime:
 
     def prepare_round(self, wake_round: WakeRound) -> bool:
         """Reject stale retries and protect a request preparing to enter the agent."""
-        if wake_round.kind in (ROUND_SCHEDULED, ROUND_THREAD):
-            # 这两类没有未读快照可查，投递时也没有 inflight 登记。
+        if wake_round.kind == ROUND_SCHEDULED:
+            # 到点的唤醒会先把机器人叫醒，不受睡眠状态拦截。
             return True
+        if wake_round.kind == ROUND_THREAD:
+            # 线程回传不叫醒睡眠中的机器人；睡着时这一轮先不跑。
+            return not self.is_sleeping(wake_round.platform_id)
         if not self._round_is_current(wake_round) or self.is_sleeping(wake_round.platform_id):
             return False
         round_id = id(wake_round)
