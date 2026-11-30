@@ -46,6 +46,7 @@ import sys
 import uuid
 from collections import deque
 from contextvars import Context as TaskContext
+from dataclasses import replace
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, ToolSet, logger
@@ -70,7 +71,9 @@ from .core.store import (
     ACTION_SKIP,
     ACTION_SLEEP_OPINION,
     ACTION_UNBLOCK,
+    ACTION_WAKE,
     CALL_ONLY_ACTIONS,
+    ActionRecord,
     DEFAULT_LOG_LIMIT,
     MAX_LOG_LIMIT,
     StateStore,
@@ -81,6 +84,7 @@ from .core.store import (
 )
 from .core.turn_lock import DEFAULT_LEASE, DEFAULT_WAIT_TIMEOUT, GlobalTurnLock
 from .core.wake import (
+    MANUAL_WAKE_REASON,
     MAX_UNANSWERED_SENDS,
     ROUND_SCHEDULED,
     WakeRound,
@@ -395,7 +399,7 @@ class WhaleWakePlugin(Star):
     @filter.permission_type(filter.PermissionType.ADMIN, raise_error=False)
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
     async def admin_wake(self, event: AstrMessageEvent):
-        """管理员发唤醒指令时叫醒她，再按未读逐个会话发起一轮。
+        """管理员发唤醒指令时叫醒她，并在发指令的私聊里发起一轮。
 
         指令名字在插件配置的 ``wake_command`` 里改，默认 ``/wake``。
         ``permission_type(ADMIN, raise_error=False)`` 让非管理员的同名消息
@@ -407,14 +411,15 @@ class WhaleWakePlugin(Star):
             return
         if not self._is_wake_command(event):
             return
-        if not self._is_admin(event):
+        if not self._is_admin(event) or self._is_own_wake(event):
             return
         try:
             await self.wake_runtime.wake(
-                "管理员唤醒",
+                MANUAL_WAKE_REASON,
                 platform_id=event.get_platform_id(),
                 umo=event.unified_msg_origin,
                 peer_name=event.get_sender_name() or "",
+                manual=True,
             )
         except Exception:  # noqa: BLE001 - 状态库出错也得把指令停下来
             logger.warning(LOG_PREFIX + "管理员唤醒失败")
@@ -606,8 +611,22 @@ class WhaleWakePlugin(Star):
             )
         except Exception:  # noqa: BLE001 - 读不到就当没有记录
             records = []
-        lines = [format_action_brief(record) for record in records]
+        lines = [
+            format_action_brief(self._action_for_chat(record, event.unified_msg_origin))
+            for record in records
+        ]
         return prompts.recent_block(status, lines)
+
+    @staticmethod
+    def _action_for_chat(record: ActionRecord, umo: str) -> ActionRecord:
+        """管理员唤醒的详情只给发指令的会话，管理页仍保留完整记录。"""
+        if (
+            record.action == ACTION_WAKE
+            and record.reason == MANUAL_WAKE_REASON
+            and record.umo != umo
+        ):
+            return replace(record, umo="", peer_name="", target="", reason="")
+        return record
 
     @staticmethod
     def _attach_temp_part(req: ProviderRequest, block: str, marker: str) -> None:
@@ -973,7 +992,10 @@ class WhaleWakePlugin(Star):
         self._record(ACTION_LIST_ACTIONS, event, reason=reason)
         if not records:
             return "这段时间没有行动记录。"
-        return "\n".join(format_action(record) for record in records)
+        return "\n".join(
+            format_action(self._action_for_chat(record, event.unified_msg_origin))
+            for record in records
+        )
 
     @filter.llm_tool(name="whale_start_sleep")
     async def whale_start_sleep(

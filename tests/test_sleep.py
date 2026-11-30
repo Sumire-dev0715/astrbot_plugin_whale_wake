@@ -9,12 +9,15 @@ from support import (
     FakeClock,
     FakeComponent,
     FakeEvent,
+    FakeRequest,
     PluginClass,
     make_plugin,
     run,
     session_lock_manager,
     start_wake_rounds,
     star_tools,
+    wake,
+    wake_event,
 )
 
 
@@ -212,9 +215,10 @@ def test_until_wakes_and_runs_unread_sessions_in_order(tmp_path):
     committed = star_tools.committed_events
     assert [item.abm.sender.user_id for item in committed] == ["111", "222"]
     assert all(item.abm.session_id == item.abm.sender.user_id for item in committed)
-    assert committed[0].abm.message_str.startswith("（系统提醒）")
-    assert "你刚醒" in committed[0].abm.message_str
-    assert "1 条未读" in committed[0].abm.message_str
+    assert all(
+        item.abm.message_str == "（系统提醒）你刚醒，这里有 1 条未读。"
+        for item in committed
+    )
     # 投出去不等于真的开跑：等 on_agent_begin 才清未读
     assert len(plugin.store.list_unread()) == 2
     run(start_wake_rounds(plugin, committed))
@@ -265,7 +269,7 @@ def test_admin_wake_command_passes_gate_and_wakes(tmp_path):
     run(plugin.gate_blocked(FakeEvent(sender_id="123", message_str="在吗")))
     star_tools.reset()
 
-    admin = FakeEvent(sender_id="999", admin=True, message_str="/wake")
+    admin = FakeEvent(sender_id="999", name="小王", admin=True, message_str="/wake")
     # 模拟 WakingCheckStage 改写事件上的文字，保留消息对象上的原文。
     admin.message_str = "wake"
     run(plugin.gate_blocked(admin))
@@ -276,11 +280,73 @@ def test_admin_wake_command_passes_gate_and_wakes(tmp_path):
 
     assert admin.is_stopped() is True
     assert plugin.wake_runtime.is_sleeping() is False
-    assert len(star_tools.committed_events) == 1
-    assert "1 条未读" in star_tools.committed_events[0].abm.message_str
+    other_round, admin_round = map(wake_event, star_tools.committed_events)
+    assert other_round.get_sender_id() == "123"
+    assert other_round.message_str == "（系统提醒）你刚醒，这里有 1 条未读。"
+    assert admin_round.unified_msg_origin == admin.unified_msg_origin
+    assert admin_round.message_str == "（系统提醒）小王把你从睡眠中叫醒了。"
+    assert plugin._is_own_wake(admin_round)
+    assert plugin.context.conversation_manager.history(admin.unified_msg_origin) == []
+
     records = plugin.store.query_actions()
     assert [record.action for record in records] == ["wake", "sleep"]
     assert records[0].reason == "管理员唤醒"
+    assert (records[0].umo, records[0].peer_name) == (admin.unified_msg_origin, "小王")
+
+    req = FakeRequest()
+    run(plugin.inject_private_guidance(other_round, req))
+    context = "\n".join(part["text"] for part in req.extra_user_content_parts)
+    assert "醒来" in context and "小王" not in context
+    log = run(plugin.whale_list_actions(other_round))
+    assert "醒来" in log and "管理员唤醒" not in log and "小王" not in log
+    assert "小王" in run(plugin.whale_list_actions(admin_round))
+
+
+def test_manual_wake_merges_invoker_unread_and_emits_once(tmp_path):
+    plugin = make_plugin(tmp_path)
+    _sleep(plugin)
+    admin = FakeEvent(sender_id="999", name="小王", admin=True, message_str="/wake")
+    for text in ("在吗", "还在吗"):
+        run(plugin.gate_blocked(FakeEvent(sender_id="999", name="小王", message_str=text)))
+
+    async def scenario():
+        await asyncio.gather(plugin.admin_wake(admin), plugin.admin_wake(admin))
+        await plugin.wake_runtime.tick()
+        committed, = star_tools.committed_events
+        assert committed.abm.message_str == "（系统提醒）小王把你从睡眠中叫醒了，这里有 2 条未读。"
+        assert plugin.store.list_unread()[0].count == 2
+        await start_wake_rounds(plugin, [committed])
+        assert plugin.store.list_unread() == []
+        await plugin.wake_runtime.retry_unread()
+        assert len(star_tools.committed_events) == 1
+        assert plugin.store.get_send_streak("Bot-A", admin.unified_msg_origin) == 0
+
+    run(scenario())
+
+
+def test_manual_wake_retries_failed_enqueue_without_unread(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock()
+    plugin.wake_runtime.clock = clock
+    _sleep(plugin)
+    # Another bot being asleep must not stop this bot's retry.
+    plugin.wake_runtime.sleep(None, platform_id="Bot-B")
+    commit = plugin.wake_runtime.deliver
+    plugin.wake_runtime.deliver = lambda _: asyncio.sleep(0, result=False)
+    admin = FakeEvent(sender_id="999", name="小王", admin=True, message_str="/wake")
+    run(plugin.admin_wake(admin))
+    assert not plugin.wake_runtime.is_sleeping("Bot-A")
+    assert star_tools.committed_events == []
+    assert plugin.store.list_unread() == []
+
+    plugin.wake_runtime.deliver = commit
+    clock.advance(wake.UNREAD_RETRY_SECONDS)
+    run(plugin.wake_runtime.tick())
+    clock.advance(wake.UNREAD_RETRY_SECONDS)
+    run(plugin.wake_runtime.tick())
+    committed, = star_tools.committed_events
+    assert committed.abm.message_str == "（系统提醒）小王把你从睡眠中叫醒了。"
+    assert plugin.wake_runtime.is_sleeping("Bot-B")
 
 
 def test_non_admin_wake_command_does_not_wake(tmp_path):
