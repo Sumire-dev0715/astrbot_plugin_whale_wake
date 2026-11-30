@@ -114,7 +114,7 @@ def test_approved_reply_segments_and_backfills_history(tmp_path, monkeypatch):
     assert manager.history(_umo("123")) == []
 
 
-def test_send_by_name_uses_remembered_private_peer(tmp_path):
+def test_send_by_id_uses_remembered_peer_name_for_action_log(tmp_path):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
     # 对方发过一条私聊，门卫记下称呼
@@ -129,7 +129,9 @@ def test_send_by_name_uses_remembered_private_peer(tmp_path):
         )
     )
 
-    reply = run(_handoff_and_drain(plugin, _event(name="小周"), "小林", "在吗？"))
+    rejected = run(_handoff_and_drain(plugin, _event(name="小周"), "小林", "在吗？"))
+    assert "只能用数字 0–9" in rejected
+    reply = run(_handoff_and_drain(plugin, _event(name="小周"), "200", "在吗？"))
 
     assert "已交接" in reply
     assert context.sent_messages == [(_umo("200"), "在吗？")]
@@ -143,11 +145,10 @@ def test_unknown_or_never_chatted_target_is_rejected(tmp_path, review_calls):
     _chat(manager, "200")
 
     assert "没和这个人私聊过" in run(_handoff_and_drain(plugin, _event(), "999", "你好"))
-    assert "没和这个人私聊过" in run(_handoff_and_drain(plugin, _event(), "没有的人", "你好"))
-    assert context.sent_messages == []
-    # 昵称认识、但会话历史里没有这个人，也不能发
+    for target in ("", "没有的人", "２００", "²00", "+200", " 200", "200 ", "2 00", 200):
+        assert "只能用数字 0–9" in run(_handoff_and_drain(plugin, _event(), target, "你好"))
     plugin.store.remember_peer(PLATFORM, "300", "只有名字")
-    assert "没和这个人私聊过" in run(_handoff_and_drain(plugin, _event(), "只有名字", "你好"))
+    assert "没和这个人私聊过" in run(_handoff_and_drain(plugin, _event(), "300", "你好"))
     assert context.sent_messages == []
     assert review_calls == []
 

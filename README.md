@@ -31,7 +31,7 @@ AstrBot 的私聊插件：让她自己决定这一轮回不回、什么时候睡
 | `whale_start_sleep(until, reason, choice)` | 申请整机睡眠，或表达当前私聊的睡眠意见。`choice` 默认 `request`，`until` 留空表示等叫醒 |
 | `whale_schedule_wakeup(at, minutes, note, window_minutes, times)` | 约一次唤醒，返回编号。`at` 给时间点，或者 `minutes` 给几分钟后；`note` 是醒来时告诉她的话。给了 `window_minutes`（最多 1440）和 `times`（最多 5），就在这段时间里随机醒几次 |
 | `whale_cancel_wakeup(id)` | 取消一个约好的唤醒 |
-| `whale_handoff_to_chat(target, intent)` | 把可分享的来意交给另一个私聊评估。`target` 填称呼或 QQ 号 |
+| `whale_handoff_to_chat(target, intent)` | 把可分享的来意交给另一个私聊评估。`target` 填 QQ 号，只能用数字 `0–9` |
 | `whale_block_contact(target, reason)` | 拉黑。`target` 是 QQ 号或当前会话里的人名，留空就是当前这个人 |
 | `whale_unblock_contact(target)` | 解除拉黑。`target` 是 QQ 号或黑名单里的名字，在别的私聊里也能用 |
 | `whale_list_actions(start, end, limit)` | 按时间段查自己的行动记录，每次最多 50 条 |
@@ -66,7 +66,7 @@ AstrBot 的私聊插件：让她自己决定这一轮回不回、什么时候睡
 
 ## 主动发消息
 
-- `whale_handoff_to_chat` 只能发给这个机器人私聊过的人，不能发给当前这个会话。按称呼找人时，对方要在装了插件之后发过消息；更早聊过的人用 QQ 号。
+- `whale_handoff_to_chat` 只能发给这个机器人私聊过的人，不能发给当前这个会话。用对方的纯数字 QQ 号指定目标。
 - 目标模型使用该私聊的模型配置、人格、历史，以及已启用的鲸群记忆。工具回执只代表交接已排队。目标明确选择发送时，才按该私聊的分段设置发送，历史只补录已发送的正文（标为“主动发的”）。
 - 只能发文字。AstrBot 内置的 `send_message_to_user` 在 WebUI 里关不掉，插件在每一轮里把它从工具列表去掉了（私聊和群聊都去掉），所以她暂时发不了图片和文件。AstrBot 自己的定时任务和后台任务的结果投递不经过插件的钩子，不受影响。
 - 行动记录里只记发给了谁，不记正文。

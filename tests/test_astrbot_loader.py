@@ -374,6 +374,7 @@ def test_astrbot_loads_plugin_and_registers_eight_tools():
     assert {name: spec["type"] for name, spec in properties.items()} == {
         "target": "string", "intent": "string", "reason": "string",
     }
+    assert "ASCII 数字 0–9" in properties["target"]["description"]
     assert payload["loaded"] is True
     assert payload["hooks"] == EXPECTED_HOOKS
     # 门卫必须排在 AstrBot 内置的空 mention 处理器前面

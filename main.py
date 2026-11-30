@@ -361,7 +361,7 @@ class WhaleWakePlugin(Star):
             event.get_platform_id(), event.unified_msg_origin
         )
         self._track_sleep_turn(event)
-        # 对方回了一条真实消息：记下称呼（whale_handoff_to_chat 按称呼找人用），
+        # 对方回了一条真实消息：记下称呼（供交接和行动记录用），
         # 并把主动消息的连发计数清零（PLAN 3.13.6）。
         self._remember_peer(event)
         try:
@@ -816,7 +816,7 @@ class WhaleWakePlugin(Star):
         """排队交接，由目标私聊决定是否主动联系。
 
         Args:
-            target(string): 私聊过的对象，填称呼或 QQ 号
+            target(string): 私聊过的对象的 QQ 号，只能用 ASCII 数字 0–9
             intent(string): 此刻联系的来意与可分享事实。勿附原话、隐私或成稿
             reason(string): 可选，行动记录用的简短原因，不附正文
         """
@@ -1228,31 +1228,13 @@ class WhaleWakePlugin(Star):
     async def _resolve_send_target(
         self, platform_id: str, raw: str
     ) -> tuple[str, str, str]:
-        """把 whale_handoff_to_chat 的 target 解析成 (QQ 号, 称呼, 错误)。
-
-        只认这个机器人私聊过的人：QQ 号要有对应的会话历史；称呼从门卫
-        记下的私聊对象里找，同名不止一个时要求改用 QQ 号。
-        """
-        target = str(raw or "").strip()
-        if not target:
-            return "", "", "target 填对方的称呼或 QQ 号。"
-        if target.isdigit():
-            sender_id, peer_name = target, self._peer_name(platform_id, target)
-        else:
-            try:
-                matches = self.store.find_peers_by_name(platform_id, target)
-            except Exception:  # noqa: BLE001 - 读不出来时别乱发
-                logger.warning(LOG_PREFIX + "读取私聊对象失败")
-                return "", "", "暂时查不了私聊过的人，等会儿再试。"
-            if not matches:
-                return "", "", "还没和这个人私聊过，不能主动发消息。"
-            if len(matches) > 1:
-                return "", "", "有不止一个人叫这个名字，请改用 QQ 号。"
-            sender_id, peer_name = matches[0]
-        umo = f"{platform_id}:FriendMessage:{sender_id}"
+        """只接受这台机器人私聊过的 QQ 号。"""
+        if not isinstance(raw, str) or not (raw.isascii() and raw.isdigit()):
+            return "", "", "target 填对方的 QQ 号，只能用数字 0–9。"
+        umo = f"{platform_id}:FriendMessage:{raw}"
         if not await self._has_private_conversation(umo):
             return "", "", "还没和这个人私聊过，不能主动发消息。"
-        return sender_id, peer_name, ""
+        return raw, self._peer_name(platform_id, raw), ""
 
     async def _has_private_conversation(self, umo: str) -> bool:
         """这个会话有没有对话历史；查不到按没有处理，宁可不发。
@@ -1377,7 +1359,7 @@ class WhaleWakePlugin(Star):
         return [{"type": "text", "text": NON_TEXT_PLACEHOLDER}]
 
     def _remember_peer(self, event: AstrMessageEvent) -> None:
-        """记下这个私聊对象的称呼，whale_handoff_to_chat 才能按称呼找人。"""
+        """记下这个私聊对象的称呼，用于交接时的目标身份和行动记录。"""
         try:
             self.store.remember_peer(
                 event.get_platform_id(),
