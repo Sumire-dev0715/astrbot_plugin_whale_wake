@@ -38,6 +38,34 @@
           "max": 3600,
           "step": 60
         }
+      },
+      "max_handoff_turns": {
+        "description": "递话线程最大轮次",
+        "type": "int",
+        "hint": "两个私聊之间连续往返递话时，一条线程最多来回多少条消息（双向合计）。超过后工具拒绝继续递话。默认 10，范围 1–20。",
+        "default": 10,
+        "slider": {
+          "min": 1,
+          "max": 20,
+          "step": 1
+        }
+      },
+      "thread_reply_delay_seconds": {
+        "description": "递话回传后的等待（秒）",
+        "type": "int",
+        "hint": "对方回传后，隔多少秒再触发来源会话的下一轮；对方没回时的系统提醒也等这么久。默认 10 秒，范围 0–120。",
+        "default": 10,
+        "slider": {
+          "min": 0,
+          "max": 120,
+          "step": 1
+        }
+      },
+      "action_keep_days": {
+        "description": "行动记录保留天数",
+        "type": "int",
+        "hint": "插件加载完成后异步删除更早的行动记录，不阻塞启动。默认保留 365 天；填 0 表示永久保留。",
+        "default": 365
       }
     }
   }

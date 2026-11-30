@@ -447,6 +447,10 @@ class WhaleWakePlugin(Star):
         """
         message_obj = getattr(event, "message_obj", None)
         message_id = str(getattr(message_obj, "message_id", "") or "")
+        # 真实平台的消息编号是数字（J0：aiocqhttp 的 message_id），不可能以
+        # ``whale-wake:`` 开头，所以前缀检查不会误伤真实消息；但光有前缀也
+        # 不算数，还必须命中本进程刚生成的随机 UUID。两道检查缺一不可，
+        # 维护时不要删掉 startswith。
         return (
             message_id.startswith(WAKE_MESSAGE_PREFIX)
             and message_id in self._own_wake_ids

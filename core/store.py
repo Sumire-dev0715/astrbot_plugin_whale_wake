@@ -9,22 +9,25 @@
 - ``blocks``           拉黑：按 platform_id + sender_id 记；
 - ``deferred_handoffs`` 待交接：限量且到期，交给目标的真实模型回合；
 - ``handoff_reply_requests`` 交接回执权限：限量、到期、只用一次；
+- ``thread_messages``   递话线程：按 thread_id 记双方来回的内容，24 小时后到期；
 - ``send_streaks``     连发计数：主动发消息时对方一直没回的连发条数；
 - ``meta``             模式版本、睡眠状态，以及见过的私聊对象（称呼）也放这里。
 
 睡眠/唤醒用 ``meta``、``pending_wakes``、``unread`` 三张表；发给别的私聊
 用 ``send_streaks`` 与 ``meta`` 里的 ``peer:`` 项；管理页只读这些表并做
-解封/取消，不改已有列的含义。行动记录没有自动清理逻辑（PLAN 3.13.1：
-全量保留）。
+解封/取消，不改已有列的含义。行动记录默认保留 ``action_keep_days`` 天
+（0 表示永久），由 main.py 在加载完成后异步调用 :meth:`StateStore.purge_old_actions`。
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 import time
 import unicodedata
 import uuid
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -48,6 +51,20 @@ MAX_DEFERRED_PER_TARGET = 3
 MAX_DEFERRED_TOTAL = 100
 DEFERRED_TTL_SECONDS = 24 * 60 * 60
 DEFERRED_LEASE_SECONDS = 10 * 60
+# 递话线程与待交接同样保留 24 小时（PLAN 3.14.1）
+THREAD_TTL_SECONDS = DEFERRED_TTL_SECONDS
+
+# 插件配置的默认值与允许范围（PLAN 3.14）。配置页把鲸醒的设置收在
+# 「鲸醒」分组下，读取时也认顶层同名键。
+CONFIG_GROUP = "wake"
+DEFAULT_MAX_HANDOFF_TURNS = 10
+MIN_MAX_HANDOFF_TURNS = 1
+MAX_MAX_HANDOFF_TURNS = 20
+DEFAULT_THREAD_REPLY_DELAY_SECONDS = 10
+MIN_THREAD_REPLY_DELAY_SECONDS = 0
+MAX_THREAD_REPLY_DELAY_SECONDS = 120
+DEFAULT_ACTION_KEEP_DAYS = 365
+ACTION_KEEP_FOREVER = 0
 
 # 3.13.6 列出的全部动作。醒来、睡下、不回、约唤醒、取消唤醒、被唤醒、
 # 主动发消息、拉黑、解除拉黑都由对应路径写入。另加唤醒跳过：对方一直没回、
@@ -198,6 +215,19 @@ CREATE TABLE IF NOT EXISTS handoff_reply_requests (
     expires_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_handoff_reply_target ON handoff_reply_requests (platform_id, target_umo);
+CREATE TABLE IF NOT EXISTS thread_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    platform_id TEXT NOT NULL,
+    source_umo TEXT NOT NULL,
+    target_umo TEXT NOT NULL,
+    turn INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    ts REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_id ON thread_messages (thread_id);
+CREATE INDEX IF NOT EXISTS idx_thread_target ON thread_messages (platform_id, target_umo);
 CREATE TABLE IF NOT EXISTS send_streaks (
     platform_id TEXT NOT NULL,
     umo TEXT NOT NULL,
@@ -356,6 +386,54 @@ def format_action_brief(record: ActionRecord) -> str:
     return " ".join(parts)
 
 
+def _config_value(config, key: str, default):
+    """读插件配置里的一个值；兼容「鲸醒」分组与顶层两种写法。"""
+    if not isinstance(config, Mapping):
+        return default
+    group = config.get(CONFIG_GROUP)
+    if isinstance(group, Mapping) and key in group:
+        return group[key]
+    return config.get(key, default)
+
+
+def _config_int(
+    config, key: str, default: int, *, minimum: int, maximum: int | None = None
+) -> int:
+    """读整数配置；读不出时用默认值，越界收到最近的边界。"""
+    raw = _config_value(config, key, default)
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        value = default
+    if maximum is not None:
+        value = min(value, maximum)
+    return max(value, minimum)
+
+
+def read_max_handoff_turns(config) -> int:
+    """一条递话线程最多几条消息（双向合计）；默认 10，范围 1–20。"""
+    return _config_int(
+        config, "max_handoff_turns", DEFAULT_MAX_HANDOFF_TURNS,
+        minimum=MIN_MAX_HANDOFF_TURNS, maximum=MAX_MAX_HANDOFF_TURNS,
+    )
+
+
+def read_thread_reply_delay_seconds(config) -> int:
+    """回传后隔多久再触发来源的下一轮；默认 10 秒，范围 0–120。"""
+    return _config_int(
+        config, "thread_reply_delay_seconds", DEFAULT_THREAD_REPLY_DELAY_SECONDS,
+        minimum=MIN_THREAD_REPLY_DELAY_SECONDS, maximum=MAX_THREAD_REPLY_DELAY_SECONDS,
+    )
+
+
+def read_action_keep_days(config) -> int:
+    """行动记录保留天数；默认 365，0 或负数表示永久保留。"""
+    return _config_int(
+        config, "action_keep_days", DEFAULT_ACTION_KEEP_DAYS,
+        minimum=ACTION_KEEP_FOREVER,
+    )
+
+
 def _pending_from_row(row) -> PendingWake:
     window_end = row["window_end"]
     return PendingWake(
@@ -377,6 +455,21 @@ class DeferredHandoff:
     note: str
     reply_to_handoff: str = ""
     is_feedback: bool = False
+
+
+@dataclass(frozen=True)
+class ThreadMessage:
+    """一条递话线程消息。保留来源与目标会话，方便区分发送方向。"""
+
+    id: int
+    thread_id: str
+    platform_id: str
+    source_umo: str
+    target_umo: str
+    turn: int
+    content: str
+    ts: float
+    expires_at: float
 
 
 class StateStore:
@@ -444,6 +537,27 @@ class StateStore:
             if "actor_name" not in action_columns:
                 conn.execute("ALTER TABLE actions ADD COLUMN actor_name TEXT NOT NULL DEFAULT ''")
             conn.commit()
+
+    async def purge_old_actions(self, keep_days: int) -> int:
+        """删掉超过 ``keep_days`` 天的行动记录，返回删除条数。
+
+        加载时由 main.py 在 init() 之后再调用，不阻塞启动；0 或负数表示
+        永久保留。删除放到线程里执行，记录多时也不卡事件循环。
+        """
+        try:
+            days = int(float(keep_days))
+        except (TypeError, ValueError):
+            return 0
+        if days <= ACTION_KEEP_FOREVER:
+            return 0
+        return await asyncio.to_thread(self._purge_old_actions, days)
+
+    def _purge_old_actions(self, keep_days: int) -> int:
+        cutoff = time.time() - keep_days * 24 * 60 * 60
+        with closing(self._connect()) as conn:
+            cursor = conn.execute("DELETE FROM actions WHERE ts < ?", (cutoff,))
+            conn.commit()
+            return int(cursor.rowcount)
 
     # -------------------------------------------------------- 行动记录
 
@@ -608,6 +722,7 @@ class StateStore:
     def _prune_handoffs(conn: sqlite3.Connection, now: float) -> None:
         conn.execute("DELETE FROM deferred_handoffs WHERE expires_at <= ?", (now,))
         conn.execute("DELETE FROM handoff_reply_requests WHERE expires_at <= ?", (now,))
+        conn.execute("DELETE FROM thread_messages WHERE expires_at <= ?", (now,))
 
     @staticmethod
     def _insert_deferred(
@@ -743,6 +858,82 @@ class StateStore:
                     "UPDATE deferred_handoffs SET claim_token = '', claim_until = 0 WHERE claim_token = ?",
                     (token,),
                 )
+
+    # ---------------------------------------------------------- 递话线程
+
+    def write_thread_message(
+        self,
+        thread_id: str,
+        platform_id: str,
+        source_umo: str,
+        target_umo: str,
+        turn: int,
+        content: str,
+        *,
+        ts: float | None = None,
+    ) -> int:
+        """记一条递话线程消息，返回编号；线程与待交接同样保留 24 小时。"""
+        moment = time.time() if ts is None else float(ts)
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "INSERT INTO thread_messages "
+                "(thread_id, platform_id, source_umo, target_umo, turn, content, ts, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(thread_id or ""),
+                    str(platform_id or ""),
+                    str(source_umo or ""),
+                    str(target_umo or ""),
+                    int(turn),
+                    str(content or ""),
+                    moment,
+                    moment + THREAD_TTL_SECONDS,
+                ),
+            )
+            conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    def read_thread_messages(self, thread_id: str) -> list[ThreadMessage]:
+        """按轮次从早到晚读一条线程的全部消息。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT id, thread_id, platform_id, source_umo, target_umo, "
+                "turn, content, ts, expires_at FROM thread_messages "
+                "WHERE thread_id = ? ORDER BY turn ASC, id ASC",
+                (str(thread_id or ""),),
+            ).fetchall()
+        return [
+            ThreadMessage(
+                id=int(row["id"]),
+                thread_id=str(row["thread_id"]),
+                platform_id=str(row["platform_id"]),
+                source_umo=str(row["source_umo"]),
+                target_umo=str(row["target_umo"]),
+                turn=int(row["turn"]),
+                content=str(row["content"]),
+                ts=float(row["ts"]),
+                expires_at=float(row["expires_at"]),
+            )
+            for row in rows
+        ]
+
+    def count_thread_turns(self, thread_id: str) -> int:
+        """一条线程已经有几条消息（双向合计）。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ?",
+                (str(thread_id or ""),),
+            ).fetchone()
+        return int(row[0])
+
+    def prune_thread_messages(self, now: float) -> int:
+        """删掉 ``now`` 时已经到期的线程消息，返回删除条数。"""
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "DELETE FROM thread_messages WHERE expires_at <= ?", (float(now),)
+            )
+            conn.commit()
+            return int(cursor.rowcount)
 
     # ---------------------------------------------------------- 待唤醒
 

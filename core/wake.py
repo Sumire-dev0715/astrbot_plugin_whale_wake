@@ -66,6 +66,8 @@ META_SLEEP_UNTIL = "sleep_until"
 META_SLEEP_PLATFORM = "sleep_platform"
 META_SLEEP_UMO = "sleep_umo"
 META_SLEEP_PEER = "sleep_peer"
+# 旧版全局睡眠键已经处理过；写进 meta 后每次加载不再重复检查
+META_LEGACY_SLEEP_MIGRATED = "legacy_sleep_migrated"
 # 睡眠按机器人记（与未读/待唤醒/拉黑/连发/行动记录同一口径），
 # 键是前缀 + 平台 ID；旧版的全局键由 _migrate_legacy_sleep 搬过来。
 SLEEPING_PREFIX = "sleeping:"
@@ -200,13 +202,19 @@ class WakeRuntime:
 
         旧数据只有一个 ``sleeping`` / ``sleep_until`` 键；升级后如果还读
         全局键，一台机器人睡下会连带影响所有机器人。搬完就删旧键，只搬一次。
+        处理完（包括本来就没有旧键）在 meta 里记 ``legacy_sleep_migrated``，
+        之后每次加载直接跳过；迁移中途出错时不写标记，下次重试。
         """
         try:
+            if self.store.get_meta(META_LEGACY_SLEEP_MIGRATED) == "1":
+                return
             legacy = self.store.get_meta(META_SLEEPING)
             if legacy != "1":
+                self.store.set_meta(META_LEGACY_SLEEP_MIGRATED, "1")
                 return
             platform_id = self.store.get_meta(META_SLEEP_PLATFORM).strip()
             if not platform_id:
+                # 旧状态在、但不知道属于哪台机器人；不写标记，下次再试
                 return
             until = _as_float(self.store.get_meta(META_SLEEP_UNTIL))
             self.store.set_meta(f"{SLEEPING_PREFIX}{platform_id}", "1")
@@ -230,6 +238,7 @@ class WakeRuntime:
                 META_SLEEP_PEER,
             ):
                 self.store.delete_meta(key)
+            self.store.set_meta(META_LEGACY_SLEEP_MIGRATED, "1")
             logger.info(
                 LOG_PREFIX + f"睡眠状态已从全局键迁到机器人 {platform_id} 名下"
             )

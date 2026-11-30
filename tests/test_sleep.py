@@ -16,6 +16,7 @@ from support import (
     session_lock_manager,
     start_wake_rounds,
     star_tools,
+    store,
     wake,
     wake_event,
 )
@@ -540,10 +541,12 @@ def test_waking_one_platform_does_not_take_other_unread(tmp_path):
 
 def test_legacy_global_sleep_key_is_migrated(tmp_path):
     """旧版的全局睡眠键搬到睡下时那个机器人的名下，不再影响所有机器人。"""
-    plugin = make_plugin(tmp_path)
-    plugin.store.set_meta("sleeping", "1")
-    plugin.store.set_meta("sleep_platform", "Bot-A")
-    plugin.store.set_meta("sleep_until", repr(1_000_120.0))
+    # 先按旧版的样子建库写键，再让插件第一次加载；否则加载时已经写过迁移标记
+    legacy = store.StateStore(tmp_path / "whale_wake.sqlite3")
+    legacy.init()
+    legacy.set_meta("sleeping", "1")
+    legacy.set_meta("sleep_platform", "Bot-A")
+    legacy.set_meta("sleep_until", repr(1_000_120.0))
 
     restarted = make_plugin(tmp_path)
     restarted.wake_runtime.clock = FakeClock(1_000_000)
