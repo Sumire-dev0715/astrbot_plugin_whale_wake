@@ -6,7 +6,7 @@ import importlib
 import sys
 import time
 
-from support import FakeContext, FakeEvent, PluginClass, make_plugin, run
+from support import FakeContext, FakeEvent, PluginClass, make_plugin, run, store
 
 PACKAGE = "whale_wake_under_test"
 
@@ -216,6 +216,23 @@ def test_actions_filter_by_time_and_action(tmp_path):
     assert [record["action"] for record in records] == ["skip"]
     assert records[0]["peerName"] == "小林"
     assert result["data"]["labels"]["skip"] == "不回"
+
+
+def test_dashboard_exposes_and_filters_both_call_only_actions(tmp_path):
+    plugin, dashboard = setup(tmp_path)
+    for action, label in (
+        (store.ACTION_HANDOFF_QUEUED, "交接已排队"),
+        (store.ACTION_LIST_ACTIONS, "查询行动"),
+    ):
+        plugin.store.record_action(action, platform_id="Bot-A", reason="简短原因")
+        REQUEST.query = {"action": action}
+        result = call(dashboard, "actions")
+        assert result["status"] == "ok"
+        records = result["data"]["records"]
+        assert [item["action"] for item in records] == [action]
+        assert records[0]["reason"] == "简短原因"
+        assert result["data"]["labels"][action] == label
+        assert call(dashboard, "overview")["data"]["actionLabels"][action] == label
 
 
 def test_actions_rejects_bad_filters(tmp_path):

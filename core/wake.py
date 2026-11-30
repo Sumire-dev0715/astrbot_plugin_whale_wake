@@ -35,9 +35,10 @@ import json
 import logging
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
+from .sleep_request import SleepCoordinator
 from .store import (
     ACTION_SLEEP,
     ACTION_WAKE,
@@ -47,6 +48,7 @@ from .store import (
     ACTION_WOKEN,
     PendingWake,
     StateStore,
+    format_action_reason,
     format_ts,
     parse_time,
 )
@@ -129,6 +131,8 @@ class WakeRuntime:
         *,
         clock: Callable[[], float] = time.time,
         rand: Callable[[float, float], float] = random.uniform,
+        sleep_schedule: tuple[float, ...] = (),
+        platforms: Callable[[], Iterable[str]] = tuple,
     ):
         self.store = store
         self.deliver = deliver
@@ -151,6 +155,11 @@ class WakeRuntime:
         # 已经发起、还没确认发出的主动消息（含 whale_handoff_to_chat 与到点的自我唤醒），
         # 按会话记占位时间；连发上限要把这段窗口算进去
         self._proactive_reserved: dict[tuple[str, str], list[tuple[object | None, float]]] = {}
+
+        self.sleep_requests = SleepCoordinator(
+            store, lambda: self.clock(), self.sleep, self.is_sleeping,
+            self._signal_timer, platforms, sleep_schedule,
+        )
 
     # ------------------------------------------------------------ 状态
 
@@ -259,6 +268,7 @@ class WakeRuntime:
         platform_id: str = "",
         umo: str = "",
         peer_name: str = "",
+        reason: str = "",
     ) -> str:
         """睡下；``until`` 为空表示一直睡到有人叫醒。"""
         platform_id = str(platform_id or "").strip()
@@ -266,16 +276,19 @@ class WakeRuntime:
             return "拿不到机器人标识，没法记睡眠状态。"
         if until is not None and until <= self.clock():
             return "这个时间已经过了，换一个时间再睡。"
+        try:
+            summary = f"睡到 {format_ts(until)}" if until is not None else "等叫醒"
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ValueError("这个时间无法使用。") from exc
         already = self.is_sleeping(platform_id)
         self._set_sleeping(platform_id, True, until)
         self._remember_sleep_session(platform_id, umo, peer_name)
-        reason = f"睡到 {format_ts(until)}" if until is not None else "等叫醒"
         self._record(
             ACTION_SLEEP,
             platform_id=platform_id,
             umo=umo,
             peer_name=peer_name,
-            reason=reason,
+            reason=format_action_reason(reason, summary=summary),
         )
         self._signal_timer()
         if already:
@@ -347,6 +360,7 @@ class WakeRuntime:
         was_sleeping = (
             self.is_sleeping(platform_id) if platform_id else self.is_sleeping()
         )
+        self.sleep_requests.cancel(platform_id)
         self._set_sleeping(platform_id, False, None)
         unread_items = self.store.list_unread(platform_id=platform_id or None)
         if not umo:
@@ -435,6 +449,7 @@ class WakeRuntime:
         note: str = "",
         window_minutes: float = 0,
         times: int = 1,
+        reason: str = "",
     ) -> tuple[int | None, str]:
         """挂一个唤醒，返回 (编号, 回执)；失败时编号为 None。"""
         now = self.clock()
@@ -464,7 +479,7 @@ class WakeRuntime:
             due_at = pending_times[0]
             kind = "window"
             window_end: float | None = now + window_seconds
-            reason = f"区间 {window_value:g} 分钟内 {times_value} 次"
+            summary = f"区间 {window_value:g} 分钟内 {times_value} 次"
         else:
             if times_value != 1:
                 return None, "要醒几次请同时给 window_minutes。"
@@ -489,7 +504,7 @@ class WakeRuntime:
                 return None, "这个时间已经过了，换一个时间。"
             kind = "at"
             window_end = None
-            reason = f"约在 {format_ts(due_at)}"
+            summary = f"约在 {format_ts(due_at)}"
 
         try:
             session_count = self.store.count_pending(
@@ -532,7 +547,7 @@ class WakeRuntime:
             umo=umo,
             peer_name=peer_name,
             target=str(pending_id),
-            reason=reason,
+            reason=format_action_reason(reason, summary=summary),
         )
         self._signal_timer()
         if has_window:
@@ -543,7 +558,7 @@ class WakeRuntime:
         return pending_id, f"约好了，编号 {pending_id}：{format_ts(due_at)}。"
 
     def cancel(
-        self, pending_id: int, *, platform_id: str | None = None
+        self, pending_id: int, *, platform_id: str | None = None, reason: str = ""
     ) -> str:
         """按编号取消一个唤醒。"""
         try:
@@ -560,7 +575,8 @@ class WakeRuntime:
         ):
             return "没有这个唤醒。"
         try:
-            self.store.delete_pending(number)
+            if not self.store.delete_pending(number):
+                return "没有这个唤醒。"
         except Exception:  # noqa: BLE001
             logger.warning(LOG_PREFIX + "删除待唤醒失败")
             return "暂时取消不了，等会儿再试。"
@@ -570,6 +586,7 @@ class WakeRuntime:
             umo=pending.umo,
             peer_name=_peer_of(self.store, pending),
             target=str(number),
+            reason=format_action_reason(reason),
         )
         self._forget_pending_meta(number)
         self._signal_timer()
@@ -611,6 +628,8 @@ class WakeRuntime:
             await self._catch_up()
         except Exception:  # noqa: BLE001 - 补发失败也要继续跑定时循环
             logger.warning(LOG_PREFIX + "恢复待唤醒时出错，定时循环继续")
+        if self.sleep_requests.schedule:
+            self._signal_timer()
         self._task = asyncio.create_task(self._loop(), name="whale-wake-timer")
 
     async def stop(self) -> None:
@@ -639,6 +658,7 @@ class WakeRuntime:
                     await self.retry_unread()
             except Exception:  # noqa: BLE001 - 重投失败下次再来
                 logger.warning(LOG_PREFIX + "重投未读失败")
+        self.sleep_requests.tick()
 
     def next_due(self) -> float | None:
         """最近一个要处理的时间点：睡到的时间或待唤醒里最早的。"""
@@ -648,6 +668,9 @@ class WakeRuntime:
             for platform_id, until in self._sleep_until.items()
             if self._sleeping.get(platform_id) and until is not None
         ]
+        sleep_due = self.sleep_requests.next_due()
+        if sleep_due is not None:
+            dues.append(sleep_due)
         return min(dues) if dues else None
 
     async def _catch_up(self) -> None:

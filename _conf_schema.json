@@ -2,13 +2,20 @@
   "wake": {
     "type": "object",
     "description": "鲸醒",
-    "hint": "前两项控制私聊全局排队：同一个机器人的所有私聊回合一次只跑一个，其余的排队。最后一项是管理员叫醒她的指令。",
+    "hint": "配置管理员唤醒指令、可选的睡眠申请时间和私聊排队。",
     "items": {
       "wake_command": {
         "description": "唤醒指令",
         "type": "string",
         "hint": "管理员在私聊里发这条消息叫醒她，默认 /wake。按整条消息匹配；AstrBot 的唤醒前缀会先去掉（默认发 /wake 时插件看到的是 wake）。",
         "default": "/wake"
+      },
+      "sleep_request_times": {
+        "description": "固定睡眠申请时间（可选）",
+        "type": "list",
+        "items": {"type": "string"},
+        "hint": "每项填本机时间 YYYY-MM-DD HH:MM。到点向每台机器人的私聊发起一次确认。默认空列表，时间不会每天重复。",
+        "default": []
       },
       "global_wait_timeout": {
         "description": "排队等待上限（秒）",

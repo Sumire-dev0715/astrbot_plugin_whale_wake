@@ -59,17 +59,23 @@ from .core import handoff as handoffs
 from .core import prompts
 from .core import segmentation
 from .core import skip as skip_runtime
+from .core.sleep_request import fixed_times
 from .core.session_lock import acquire_lock, hold_lock
 from .core.store import (
     ACTION_BLOCK,
+    ACTION_HANDOFF_QUEUED,
+    ACTION_LIST_ACTIONS,
     ACTION_SEND,
     ACTION_SKIP,
+    ACTION_SLEEP_OPINION,
     ACTION_UNBLOCK,
+    CALL_ONLY_ACTIONS,
     DEFAULT_LOG_LIMIT,
     MAX_LOG_LIMIT,
     StateStore,
     format_action,
     format_action_brief,
+    format_action_reason,
     parse_time,
 )
 from .core.turn_lock import DEFAULT_LEASE, DEFAULT_WAIT_TIMEOUT, GlobalTurnLock
@@ -122,6 +128,7 @@ NON_TEXT_PLACEHOLDER = "[非文字消息]"
 # whale_handoff_to_chat 等目标会话锁的短超时；J0 只要求"短超时"，5 秒是保守取值
 SEND_LOCK_TIMEOUT = 5.0
 HANDOFF_REVIEW_TIMEOUT = 60.0
+SLEEP_OWNER_EXTRA = "whale_sleep_pipeline_owner"
 # 主动发消息写进历史时的开头标记（PLAN 3.13.6）
 PROACTIVE_HISTORY_PREFIX = "（主动发的）"
 # 近况块里「挂着几个唤醒」的显示上限，块的长度因此有固定上界
@@ -166,7 +173,11 @@ class WhaleWakePlugin(Star):
             wait_timeout=self._number("global_wait_timeout", DEFAULT_WAIT_TIMEOUT),
             lease=self._number("global_lease", DEFAULT_LEASE),
         )
-        self.wake_runtime = WakeRuntime(self.store, self._commit_wake_round)
+        self.wake_runtime = WakeRuntime(
+            self.store, self._commit_wake_round,
+            sleep_schedule=fixed_times(self._cfg("sleep_request_times", [])),
+            platforms=self._sleep_platforms,
+        )
         self._wake_start_task: asyncio.Task | None = None
         self._own_wake_ids: set[str] = set()
         self._own_wake_order: deque[str] = deque(maxlen=OWN_WAKE_HISTORY)
@@ -208,6 +219,16 @@ class WhaleWakePlugin(Star):
             return bool(getter())
         except Exception:  # noqa: BLE001 - 读不到就按没准备好处理
             return False
+
+    def _sleep_platforms(self) -> list[str]:
+        manager = getattr(self.context, "platform_manager", None)
+        getter = getattr(manager, "get_insts", None)
+        if not callable(getter):
+            return []
+        return [
+            meta.id for adapter in getter()
+            if (meta := adapter.meta()).id and meta.name != CRON_PLATFORM
+        ]
 
     def _start_wake_runtime(self) -> None:
         """启动唤醒定时任务；没有运行中的事件循环（测试）时留给调用方。"""
@@ -354,7 +375,12 @@ class WhaleWakePlugin(Star):
             event.stop_event()
             return
         if own_wake:
+            self._track_sleep_turn(event)
             return
+        self.wake_runtime.sleep_requests.user_message(
+            event.get_platform_id(), event.unified_msg_origin
+        )
+        self._track_sleep_turn(event)
         # 对方回了一条真实消息：记下称呼（whale_handoff_to_chat 按称呼找人用），
         # 并把主动消息的连发计数清零（PLAN 3.13.6）。
         self._remember_peer(event)
@@ -470,15 +496,34 @@ class WhaleWakePlugin(Star):
 
     # ======================================================== 全局排队
 
+    def _track_sleep_turn(self, event: AstrMessageEvent) -> None:
+        owner = self.wake_runtime.sleep_requests.track(
+            event.get_platform_id(), event.unified_msg_origin
+        )
+        event.set_extra(SLEEP_OWNER_EXTRA, owner)
+
     @filter.on_waiting_llm_request()
     async def queue_private_turn(self, event: AstrMessageEvent):
         """私聊回合进全局队列；群聊与 cron 直接放行。"""
         if not self._is_private_user_event(event):
             return
-        await self.turn_lock.enter(event)
+        self._track_sleep_turn(event)
+        try:
+            await self.turn_lock.enter(event)
+        except asyncio.CancelledError:
+            event.stop_event()
+            raise
         # 门卫查过以后还在队列里排队的消息，轮到它时再查一次黑名单：
         # 排队窗口里被拉黑的，这一轮不跑模型，并马上放掉刚拿到的全局锁。
         if self._is_blocked(event):
+            event.stop_event()
+            self.turn_lock.release_current()
+            return
+        if (
+            self.wake_runtime.is_sleeping(event.get_platform_id())
+            and not self._is_own_wake(event)
+            and await self._backfill_sleeping_message(event)
+        ):
             event.stop_event()
             self.turn_lock.release_current()
 
@@ -571,8 +616,12 @@ class WhaleWakePlugin(Star):
             "睡着" if self.wake_runtime.is_sleeping(platform_id) else "醒着"
         )
         status += f"，挂着 {_pending_label(pending)} 个唤醒"
+        if self.wake_runtime.sleep_requests.pending_request(platform_id) is not None:
+            status += "，有待处理的睡眠申请"
         try:
-            records = self.store.query_actions(limit=5, platform_id=platform_id)
+            records = self.store.query_actions(
+                limit=5, platform_id=platform_id, exclude_actions=CALL_ONLY_ACTIONS
+            )
         except Exception:  # noqa: BLE001 - 读不到就当没有记录
             records = []
         lines = [format_action_brief(record) for record in records]
@@ -659,13 +708,10 @@ class WhaleWakePlugin(Star):
 
     @filter.llm_tool(name="whale_skip_reply")
     async def whale_skip_reply(self, event: AstrMessageEvent, reason: str = "") -> str:
-        """这轮什么都不发，先结束工具调用循环；下一条消息照常处理。
-
-        调用时不要同时说话：同一个响应里已经说出的文字会先发出去。
-        reason 只写进行动记录，不会进对话历史。
+        """结束这轮，不再回复，下一条消息照常处理。调用时别同时说话，已说出的文字仍会发出。
 
         Args:
-            reason(string): 这次不回的原因，只记进行动记录
+            reason(string): 可选，行动记录用的简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -679,13 +725,11 @@ class WhaleWakePlugin(Star):
     async def whale_block_contact(
         self, event: AstrMessageEvent, target: str = "", reason: str = ""
     ) -> str:
-        """把某个人拉进黑名单，之后他发来的私聊消息和指令都不执行，也不唤醒你。
-
-        拉黑按机器人和 QQ 号记。只有你能解除，用 whale_unblock_contact。
+        """拉黑后忽略该人的私聊和指令。可用 whale_unblock_contact 解除。
 
         Args:
-            target(string): QQ 号或当前会话里的人名；留空表示当前这个人
-            reason(string): 原因，只进行动记录
+            target(string): QQ 号或当前私聊人名，默认当前人
+            reason(string): 可选，行动记录用的简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -700,7 +744,7 @@ class WhaleWakePlugin(Star):
         try:
             if self.store.is_blocked(platform_id, sender_id):
                 return "这个人已经在黑名单里。"
-            self.store.add_block(platform_id, sender_id, peer_name, reason)
+            self.store.add_block(platform_id, sender_id, peer_name, format_action_reason(reason))
         except Exception:  # noqa: BLE001 - 状态库出错时给模型一条可重试的回执
             logger.warning(LOG_PREFIX + "写入黑名单失败")
             return "黑名单暂时写不进去，等会儿再试。"
@@ -718,13 +762,14 @@ class WhaleWakePlugin(Star):
         return "已拉黑。之后他发来的消息和指令都不会再处理。"
 
     @filter.llm_tool(name="whale_unblock_contact")
-    async def whale_unblock_contact(self, event: AstrMessageEvent, target: str = "") -> str:
-        """解除拉黑。在别的私聊里也可以，按 QQ 号或黑名单里的名字指定。
-
-        只有你能调用；聊天里没有对应的解封指令。
+    async def whale_unblock_contact(
+        self, event: AstrMessageEvent, target: str = "", reason: str = ""
+    ) -> str:
+        """解除拉黑，也可在其他私聊调用。
 
         Args:
-            target(string): QQ 号，或黑名单里的名字
+            target(string): QQ 号或黑名单里的名字
+            reason(string): 可选，行动记录用的简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -752,7 +797,7 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + "解除拉黑失败")
             return "黑名单暂时读不出来，等会儿再试。"
         if not await self._unblock_peer(
-            platform_id, sender_id, umo=event.unified_msg_origin
+            platform_id, sender_id, umo=event.unified_msg_origin, reason=reason
         ):
             return "黑名单里没有这个人。"
         logger.info(LOG_PREFIX + "解除了一条拉黑")
@@ -760,13 +805,14 @@ class WhaleWakePlugin(Star):
 
     @filter.llm_tool(name="whale_handoff_to_chat")
     async def whale_handoff_to_chat(
-        self, event: AstrMessageEvent, target: str = "", intent: str = ""
+        self, event: AstrMessageEvent, target: str = "", intent: str = "", reason: str = ""
     ) -> str:
-        """请另一个私聊自己判断要不要主动联系对方。回执只表示交接已排队。
+        """排队交接，由目标私聊决定是否主动联系。
 
         Args:
-            target(string): 同一机器人私聊过的对象，填对方称呼或 QQ 号
-            intent(string): 为什么此刻值得联系，以及可告知对方的事实。不附私聊原话、隐私或成稿
+            target(string): 私聊过的对象，填称呼或 QQ 号
+            intent(string): 此刻联系的来意与可分享事实。勿附原话、隐私或成稿
+            reason(string): 可选，行动记录用的简短原因，不附正文
         """
         if not self._is_private_user_event(event) or event.get_extra(handoffs.EVENT_EXTRA):
             return OUT_OF_SCOPE
@@ -794,6 +840,9 @@ class WhaleWakePlugin(Star):
         task.add_done_callback(lambda _: self.wake_runtime.release_proactive(
             platform_id, target_umo, token=handoff
         ))
+        self._record(
+            ACTION_HANDOFF_QUEUED, event, reason=reason, target=sender_id, peer_name=peer_name
+        )
         return "已交接给目标私聊排队，由目标会话决定是否开口。"
 
     def _can_review_handoff(self, handoff: handoffs.Handoff) -> bool:
@@ -809,6 +858,7 @@ class WhaleWakePlugin(Star):
 
     async def _review_handoff(self, handoff: handoffs.Handoff) -> None:
         platform_id, target_umo = handoff.platform_id, handoff.target_umo
+        self.wake_runtime.sleep_requests.track(platform_id, target_umo)
         try:
             if not await self.turn_lock.enter_platform(platform_id):
                 return
@@ -865,7 +915,7 @@ class WhaleWakePlugin(Star):
                 )
 
     async def _unblock_peer(
-        self, platform_id: str, sender_id: str, *, umo: str = ""
+        self, platform_id: str, sender_id: str, *, umo: str = "", reason: str = ""
     ) -> bool:
         """解除一条拉黑并记进行动记录；没有这个人时返回 False。
 
@@ -883,6 +933,7 @@ class WhaleWakePlugin(Star):
                 umo=umo,
                 peer_name=record.peer_name,
                 target=str(sender_id),
+                reason=format_action_reason(reason),
             )
         except Exception:  # noqa: BLE001 - 已解除，记录失败只记 warning
             logger.warning(LOG_PREFIX + "行动记录写入失败")
@@ -895,13 +946,15 @@ class WhaleWakePlugin(Star):
         start: str = "",
         end: str = "",
         limit: int = DEFAULT_LOG_LIMIT,
+        reason: str = "",
     ) -> str:
-        """查看你自己的行动记录：醒来、睡下、不回、约唤醒、拉黑等，只记动作不记内容。
+        """查当前机器人的行动记录，略过查询本身。
 
         Args:
-            start(string): 起始时间，如 2026-11-27 10:00，留空不限
-            end(string): 结束时间，格式同上，留空不限
-            limit(int): 最多几条，默认 20，最多 50
+            start(string): 起始时间，如 2026-11-27 10:00，默认不限
+            end(string): 结束时间，同格式，默认不限
+            limit(int): 默认 20，最多 50
+            reason(string): 可选，行动记录用的简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -918,43 +971,64 @@ class WhaleWakePlugin(Star):
             count = DEFAULT_LOG_LIMIT
         count = max(1, min(count, MAX_LOG_LIMIT))
         try:
-            # 只给当前机器人看自己的行动记录：记录里带会话 UMO（含对方 QQ）
-            # 和拉黑/不回的原因，跨机器人返回会把这些带进别的私聊上下文。
+            # 记录含会话和原因，只给当前机器人看，并略过查询本身。
             records = self.store.query_actions(
                 start_ts,
                 end_ts,
                 count,
                 platform_id=event.get_platform_id(),
+                exclude_actions=(ACTION_LIST_ACTIONS,),
             )
         except Exception:  # noqa: BLE001 - 读不出来时别把工具异常扔给模型
             logger.warning(LOG_PREFIX + "读取行动记录失败")
             return "行动记录暂时读不出来，等会儿再试。"
+        # 先读后记，本次查询不会出现在自己的结果里。
+        self._record(ACTION_LIST_ACTIONS, event, reason=reason)
         if not records:
             return "这段时间没有行动记录。"
         return "\n".join(format_action(record) for record in records)
 
     @filter.llm_tool(name="whale_start_sleep")
-    async def whale_start_sleep(self, event: AstrMessageEvent, until: str = "") -> str:
-        """睡一会儿：睡着后收到的私聊只补进历史、记成未读，不叫醒你。
-        可以给 until（如 2026-11-28 08:00）；不给就等叫醒。
-        睡前可以写日记、更新 self.md。
+    async def whale_start_sleep(
+        self,
+        event: AstrMessageEvent,
+        until: str = "",
+        reason: str = "",
+        choice: str = "request",
+    ) -> str:
+        """想休息时申请整机睡眠，或替当前私聊表态。睡前可写日记、更新 self.md。
 
         Args:
-            until(string): 醒来的时间，留空表示等叫醒
+            until(string): 醒来时间 YYYY-MM-DD HH:MM，留空等叫醒
+            reason(string): 可选简短原因，不附正文
+            choice(string): request 申请，agree 这次同意，wait 等聊完，later 晚点再提，always 下次对方发消息前总同意
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
+        choice = str(choice or "request").strip().lower()
+        if choice not in {"request", "agree", "wait", "later", "always"}:
+            return "choice 只能是 request、agree、wait、later 或 always。"
+        coordinator = self.wake_runtime.sleep_requests
+        platform_id = event.get_platform_id()
+        umo = event.unified_msg_origin
         try:
-            until_ts = parse_time(until) if str(until or "").strip() else None
+            if choice != "request":
+                if str(until or "").strip():
+                    return "只有申请睡觉时可以设置醒来时间。"
+                reply = coordinator.opinion(platform_id, umo, choice)
+                self._record(ACTION_SLEEP_OPINION, event, target=choice, reason=reason)
+                return reply
+            try:
+                until_ts = parse_time(until)
+            except (OverflowError, OSError):
+                return "这个时间无法使用。"
+            return coordinator.request(
+                platform_id, umo, event.get_sender_name() or "",
+                until=until_ts, reason=format_action_reason(reason),
+                owner=event.get_extra(SLEEP_OWNER_EXTRA),
+            )
         except ValueError as exc:
             return str(exc)
-        try:
-            return self.wake_runtime.sleep(
-                until_ts,
-                platform_id=event.get_platform_id(),
-                umo=event.unified_msg_origin,
-                peer_name=event.get_sender_name() or "",
-            )
         except Exception:  # noqa: BLE001 - 状态库出错时给模型一条可重试的回执
             logger.warning(LOG_PREFIX + "写入睡眠状态失败")
             return "睡眠状态暂时写不进去，等会儿再试。"
@@ -968,16 +1042,18 @@ class WhaleWakePlugin(Star):
         note: str = "",
         window_minutes: int = 0,
         times: int = 1,
+        reason: str = "",
     ) -> str:
-        """约一次唤醒，到点在原会话发起一轮，并告诉你 note；返回编号，用 whale_cancel_wakeup 取消。
-        也可以给 window_minutes 和 times，在接下来这段时间里随机醒几次。
+        """在原会话发起唤醒并告诉你 note，可定时或在区间内随机醒。
+        用返回的编号调用 whale_cancel_wakeup 取消。
 
         Args:
             at(string): 时间点，如 2026-11-28 08:00
-            minutes(int): 或者多少分钟后
-            note(string): 醒来时告诉你的一句话
-            window_minutes(int): 不定时唤醒的区间（分钟），最多 1440
-            times(int): 不定时醒几次，最多 5
+            minutes(int): 或多少分钟后
+            note(string): 醒来时的提醒
+            window_minutes(int): 或随机唤醒区间，最多 1440 分钟
+            times(int): 随机醒几次，最多 5
+            reason(string): 可选，行动记录用的简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
@@ -991,6 +1067,7 @@ class WhaleWakePlugin(Star):
                 note=note,
                 window_minutes=window_minutes,
                 times=times,
+                reason=reason,
             )
         except Exception:  # noqa: BLE001 - 状态库出错时给模型一条可重试的回执
             logger.warning(LOG_PREFIX + "约唤醒失败")
@@ -998,17 +1075,20 @@ class WhaleWakePlugin(Star):
         return reply
 
     @filter.llm_tool(name="whale_cancel_wakeup")
-    async def whale_cancel_wakeup(self, event: AstrMessageEvent, id: int = 0) -> str:
-        """取消一个约好的唤醒。
+    async def whale_cancel_wakeup(
+        self, event: AstrMessageEvent, id: int = 0, reason: str = ""
+    ) -> str:
+        """取消约好的唤醒。
 
         Args:
-            id(int): schedule_wakeup 返回的编号
+            id(int): 约唤醒返回的编号
+            reason(string): 可选，行动记录用的简短原因，不附正文
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
         try:
             return self.wake_runtime.cancel(
-                id, platform_id=event.get_platform_id()
+                id, platform_id=event.get_platform_id(), reason=reason
             )
         except Exception:  # noqa: BLE001
             logger.warning(LOG_PREFIX + "取消唤醒失败")
@@ -1374,7 +1454,7 @@ class WhaleWakePlugin(Star):
                 umo=event.unified_msg_origin,
                 peer_name=event.get_sender_name() if peer_name is None else peer_name,
                 target=target,
-                reason=reason,
+                reason=format_action_reason(reason),
             )
         except Exception:  # noqa: BLE001 - 行动记录失败不能拖垮这一轮
             logger.warning(LOG_PREFIX + "行动记录写入失败")

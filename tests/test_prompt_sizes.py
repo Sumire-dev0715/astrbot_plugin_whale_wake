@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 import sys
 from pathlib import Path
 
 from scripts import prompt_sizes
-from support import FakeEvent, FakeRequest, make_plugin, prompts, run
+from support import FakeEvent, FakeRequest, PluginClass, make_plugin, prompts, run, store
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -41,6 +42,15 @@ def test_collect_sizes_has_required_fields():
     assert sizes["review_within_limit"] is True
 
 
+def test_prompt_budget_includes_optional_reason_for_all_tools():
+    for name in prompt_sizes.collect_sizes()["tools"]:
+        method = getattr(PluginClass, name)
+        assert inspect.signature(method).parameters["reason"].default == ""
+        schema = prompt_sizes.tool_schema(method)["function"]["parameters"]
+        assert schema["properties"]["reason"]["type"] == "string"
+        assert schema["properties"]["reason"]["description"]
+
+
 def test_recent_block_worst_case_is_really_the_upper_bound():
     """近况块按固定上限截断：更长的称呼、目标和次数都不会让它更长。"""
     worst = prompt_sizes.worst_case_recent()
@@ -49,6 +59,11 @@ def test_recent_block_worst_case_is_really_the_upper_bound():
     action_lines = [line for line in worst.splitlines() if "主动发消息" in line]
     assert len(action_lines) == 5
     assert all("→" in line for line in action_lines)
+    longest_label = max(
+        len(label) for action, label in store.ACTION_LABELS.items()
+        if action not in store.CALL_ONLY_ACTIONS
+    )
+    assert longest_label == len(store.ACTION_LABELS[store.ACTION_SEND])
 
 
 def test_recent_block_is_shorter_when_there_is_nothing():

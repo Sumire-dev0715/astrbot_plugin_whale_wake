@@ -33,12 +33,20 @@ def test_recent_block_lists_five_newest_actions_of_this_bot(tmp_path):
         umo="Bot-B:FriendMessage:9",
         peer_name="别的人",
     )
+    # 调用记录比真正的动作新，但不能占用近况块的五条名额。
+    for offset, action in enumerate(store.CALL_ONLY_ACTIONS, start=10):
+        plugin.store.record_action(
+            action, ts=base + offset, platform_id="Bot-A", reason="调用原因"
+        )
     request = FakeRequest("")
 
     run(plugin.inject_private_guidance(FakeEvent(platform_id="Bot-A"), request))
 
     block = _block(request)
     assert block.startswith(prompts.RECENT_MARKER)
+    assert all(store.ACTION_LABELS[action] not in block for action in store.CALL_ONLY_ACTIONS)
+    assert "调用原因" not in block
+    assert len(block.splitlines()) == 7
     assert "醒着" in block
     assert "人6" in block and "人2" in block
     assert "人1" not in block and "人0" not in block

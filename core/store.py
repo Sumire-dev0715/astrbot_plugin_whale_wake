@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -30,6 +31,8 @@ SCHEMA_VERSION = 1
 # wake_log 每次最多返回这么多条（PLAN 3.13.6）
 MAX_LOG_LIMIT = 50
 DEFAULT_LOG_LIMIT = 20
+MAX_ACTION_REASON_CHARS = 200
+_REASON_MARKUP = str.maketrans("<>[]", "＜＞［］")
 # 提示词「近况」块里每条行动能带的一个称呼/目标最多显示这么多字：
 # 块要算进 1200 字上限，长 QQ 号或长昵称必须截断
 BRIEF_FIELD_CHARS = 6
@@ -41,6 +44,8 @@ PEER_META_PREFIX = "peer:"
 # 连发已满时，到点的自我唤醒不发起（见 3.13.6 的连发限制）。
 ACTION_WAKE = "wake"
 ACTION_SLEEP = "sleep"
+ACTION_SLEEP_REQUEST = "sleep_request"
+ACTION_SLEEP_OPINION = "sleep_opinion"
 ACTION_SKIP = "skip"
 ACTION_WAKE_LATER = "wake_later"
 ACTION_WAKE_CANCEL = "wake_cancel"
@@ -49,10 +54,18 @@ ACTION_WAKE_UNANSWERED = "wake_unanswered"
 ACTION_SEND = "send"
 ACTION_BLOCK = "block"
 ACTION_UNBLOCK = "unblock"
+ACTION_HANDOFF_QUEUED = "handoff_queued"
+ACTION_LIST_ACTIONS = "list_actions"
+# 工具回执不代表已送达或有新的状态，近况块只显示实际行动。
+CALL_ONLY_ACTIONS = (
+    ACTION_HANDOFF_QUEUED, ACTION_LIST_ACTIONS, ACTION_SLEEP_REQUEST, ACTION_SLEEP_OPINION,
+)
 
 ACTION_LABELS = {
     ACTION_WAKE: "醒来",
     ACTION_SLEEP: "睡下",
+    ACTION_SLEEP_REQUEST: "申请睡觉",
+    ACTION_SLEEP_OPINION: "睡眠意见",
     ACTION_SKIP: "不回",
     ACTION_WAKE_LATER: "约唤醒",
     ACTION_WAKE_CANCEL: "取消唤醒",
@@ -61,6 +74,8 @@ ACTION_LABELS = {
     ACTION_SEND: "主动发消息",
     ACTION_BLOCK: "拉黑",
     ACTION_UNBLOCK: "解除拉黑",
+    ACTION_HANDOFF_QUEUED: "交接已排队",
+    ACTION_LIST_ACTIONS: "查询行动",
 }
 
 _SCHEMA = """
@@ -206,8 +221,22 @@ def format_ts(ts: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
+def format_action_reason(reason: str, *, summary: str = "") -> str:
+    """把自由文本压成有长度限制的一行，可附在已有的时间摘要之后。"""
+    if not isinstance(reason, str):
+        return summary
+    text = "".join(
+        " " if char.isspace() else char
+        for char in reason
+        if char.isspace() or not unicodedata.category(char).startswith("C")
+    )
+    text = " ".join(text.split()).translate(_REASON_MARKUP)
+    text = text[:MAX_ACTION_REASON_CHARS].rstrip()
+    return "；".join(part for part in (summary, text) if part)
+
+
 def format_action(record: ActionRecord) -> str:
-    """把一条行动记录排成一行，供 wake_log 交给模型。"""
+    """把一条行动记录排成一行，供 whale_list_actions 交给模型。"""
     parts = [f"{format_ts(record.ts)} {record.label}"]
     if record.peer_name:
         parts.append(f"对方：{record.peer_name}")
@@ -349,6 +378,7 @@ class StateStore:
         *,
         platform_id: str | None = None,
         action: str | None = None,
+        exclude_actions: tuple[str, ...] = (),
     ) -> list[ActionRecord]:
         """按时间段/机器人/动作查行动记录，从新到旧；最多 MAX_LOG_LIMIT 条。"""
         count = max(1, min(int(limit), MAX_LOG_LIMIT))
@@ -369,6 +399,10 @@ class StateStore:
         if action is not None:
             sql += " AND action = ?"
             params.append(str(action))
+        if exclude_actions:
+            placeholders = ", ".join("?" for _ in exclude_actions)
+            sql += f" AND action NOT IN ({placeholders})"
+            params.extend(exclude_actions)
         sql += " ORDER BY ts DESC, id DESC LIMIT ?"
         params.append(count)
         with closing(self._connect()) as conn:

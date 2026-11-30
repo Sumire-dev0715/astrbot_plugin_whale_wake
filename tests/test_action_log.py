@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from support import FakeEvent, StubMessage, StubPart, make_plugin, run, store
+from support import FakeClock, FakeEvent, StubMessage, StubPart, make_plugin, run, store
 
 
 def _count_rows(plugin) -> int:
@@ -112,15 +112,63 @@ def test_action_log_has_no_message_or_memory_content(tmp_path):
     run(plugin.whale_skip_reply(event, "今天累了"))
     run(plugin.rewrite_skip_turn(event, run_context, None))
     run(plugin.whale_block_contact(event, "", "骚扰"))
-    run(plugin.whale_unblock_contact(event, "123"))
+    run(plugin.whale_unblock_contact(event, "123", reason="给对方一次机会"))
 
     raw = (plugin.data_dir / "whale_wake.sqlite3").read_bytes()
     assert message_text.encode() not in raw
     assert memory_text.encode() not in raw
     records = plugin.store.query_actions()
-    assert [record.action for record in records] == ["unblock", "block", "skip"]
+    assert [(record.action, record.reason) for record in records] == [
+        ("unblock", "给对方一次机会"), ("block", "骚扰"), ("skip", "今天累了"),
+    ]
     assert all(record.umo and record.peer_name for record in records)
     assert all(record.ts > 0 for record in records)
+
+
+def test_reason_is_bounded_and_kept_on_one_line(tmp_path):
+    plugin = make_plugin(tmp_path)
+    reason = "  需要\n\t稍等\x00\u202e\ud800 [标记] <结束>  " + "字" * 300
+    expected_prefix = "需要 稍等 ［标记］ ＜结束＞ "
+    event = FakeEvent()
+
+    assert "已拉黑" in run(plugin.whale_block_contact(event, reason=reason))
+
+    record = plugin.store.query_actions()[0]
+    assert record.reason.startswith(expected_prefix)
+    assert record.reason[len(expected_prefix):] == "字" * (
+        store.MAX_ACTION_REASON_CHARS - len(expected_prefix)
+    )
+    assert plugin.store.get_block(event.get_platform_id(), event.get_sender_id()).reason == record.reason
+    assert store.format_action_reason(None) == ""
+
+
+def test_wakeup_tools_log_reasons_and_keep_time_summaries(tmp_path):
+    plugin = make_plugin(tmp_path)
+    clock = FakeClock(1_800_000_000)
+    plugin.wake_runtime.clock = clock
+    event = FakeEvent()
+    note = "仅在唤醒时使用的提醒正文"
+
+    assert "已经过了" in run(plugin.whale_start_sleep(event, str(int(clock() - 60)), "忽略"))
+    assert "睡下了" in run(plugin.whale_start_sleep(event, reason="休息"))
+    assert "醒来时间已更新" in run(plugin.whale_start_sleep(event, str(int(clock() + 120))))
+    assert "只能给一个" in run(plugin.whale_schedule_wakeup(event, at="明天", minutes=1))
+    assert "约好了" in run(plugin.whale_schedule_wakeup(event, minutes=5, note=note, reason="稍后再看"))
+    pending = plugin.store.list_pending()[0]
+    assert pending.note == note
+    assert "没有这个" in run(plugin.whale_cancel_wakeup(FakeEvent(platform_id="Bot-B"), pending.id))
+    assert "已取消" in run(plugin.whale_cancel_wakeup(event, pending.id, "计划有变"))
+    assert "没有这个" in run(plugin.whale_cancel_wakeup(event, pending.id, "忽略"))
+
+    records = plugin.store.query_actions()
+    assert [(record.action, record.reason) for record in records] == [
+        ("wake_cancel", "计划有变"),
+        ("wake_later", f"约在 {store.format_ts(clock() + 300)}；稍后再看"),
+        ("sleep", f"睡到 {store.format_ts(clock() + 120)}"),
+        ("sleep", "等叫醒；休息"),
+    ]
+    assert records[0].target == records[1].target == str(pending.id)
+    assert all(note not in store.format_action(record) for record in records)
 
 
 def test_actions_are_kept_and_whale_list_actions_caps_at_50(tmp_path):
@@ -179,15 +227,30 @@ def test_whale_list_actions_date_only_end_includes_whole_day(tmp_path):
     assert "解除拉黑" in text
 
 
-def test_whale_list_actions_rejects_bad_time_and_empty_range(tmp_path):
+def test_whale_list_actions_records_only_valid_queries(tmp_path):
     plugin = make_plugin(tmp_path)
 
-    bad = run(plugin.whale_list_actions(FakeEvent(), "昨天", ""))
+    event = FakeEvent()
+    bad = run(plugin.whale_list_actions(event, "昨天", ""))
     assert "看不懂" in bad
-    reversed_range = run(plugin.whale_list_actions(FakeEvent(), "2026-11-28", "2026-11-27"))
+    reversed_range = run(plugin.whale_list_actions(event, "2026-11-28", "2026-11-27"))
     assert "晚于" in reversed_range
-    empty = run(plugin.whale_list_actions(FakeEvent(), "", ""))
+    assert plugin.store.query_actions() == []
+
+    empty = run(plugin.whale_list_actions(event, reason="回看近况"))
     assert "没有行动记录" in empty
+    record, = plugin.store.query_actions()
+    assert (record.action, record.reason) == ("list_actions", "回看近况")
+    assert (record.platform_id, record.umo) == (event.get_platform_id(), event.unified_msg_origin)
+
+    plugin.store.record_action(
+        store.ACTION_HANDOFF_QUEUED, platform_id=event.get_platform_id(), target="200"
+    )
+    past = run(plugin.whale_list_actions(event, end="2000-01-01", reason="再次查询"))
+    assert "没有行动记录" in past
+    handoff, = plugin.store.query_actions(action=store.ACTION_HANDOFF_QUEUED)
+    assert run(plugin.whale_list_actions(event, limit=1)) == store.format_action(handoff)
+    assert len(plugin.store.query_actions(action=store.ACTION_LIST_ACTIONS)) == 3
 
 
 def test_tools_refuse_group_chat(tmp_path):

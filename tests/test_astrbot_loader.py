@@ -191,10 +191,9 @@ print(
     + json.dumps(
         {
             "tools": sorted(tool.name for tool in llm_tools.func_list),
-            "handoff_parameters": next(
-                tool.parameters for tool in llm_tools.func_list
-                if tool.name == "whale_handoff_to_chat"
-            ),
+            "tool_parameters": {
+                tool.name: tool.parameters for tool in llm_tools.func_list
+            },
             "loaded": bool(captured),
             "hooks": sorted(handler.handler_name for handler in ours),
             "gate": {
@@ -302,9 +301,16 @@ def test_astrbot_loads_plugin_and_registers_eight_tools():
     assert lines, completed.stdout + completed.stderr
     payload = json.loads(lines[-1][len("LOAD_JSON ") :])
     assert payload["tools"] == EXPECTED
-    properties = payload["handoff_parameters"]["properties"]
+    parameters = payload["tool_parameters"]
+    for name in EXPECTED:
+        assert parameters[name]["properties"]["reason"]["type"] == "string"
+        assert "reason" not in parameters[name].get("required", [])
+    sleep_schema = parameters["whale_start_sleep"]
+    assert sleep_schema["properties"]["choice"]["type"] == "string"
+    assert "choice" not in sleep_schema.get("required", [])
+    properties = parameters["whale_handoff_to_chat"]["properties"]
     assert {name: spec["type"] for name, spec in properties.items()} == {
-        "target": "string", "intent": "string",
+        "target": "string", "intent": "string", "reason": "string",
     }
     assert payload["loaded"] is True
     assert payload["hooks"] == EXPECTED_HOOKS

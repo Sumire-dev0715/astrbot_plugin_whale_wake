@@ -6,7 +6,7 @@
 - 每个 LLM 工具的名字、AstrBot 实际发送的完整 description（短描述与长
   描述），以及参数说明（口径同 AstrBot 4.29.4 的 ``register_llm_tool``）；
 - 近况块的最坏情况：5 条行动都取最长动作名，称呼/目标各取截断上限，
-  状态取「睡着，挂着 99+ 个唤醒」。实际块不会比它更长。
+  状态取「睡着，挂着 99+ 个唤醒，有待处理的睡眠申请」。实际块不会比它更长。
 
 ``total`` = 说明 + 全部工具声明 + 近况块，上限 1200 字。
 交接评估使用独立请求，其固定说明 ``review_guidance`` 单独计量，上限 400 字。
@@ -113,7 +113,7 @@ def worst_case_recent() -> str:
         for index in range(5)
     ]
     lines = [store.format_action_brief(record) for record in records]
-    return prompts.recent_block("睡着，挂着 99+ 个唤醒", lines)
+    return prompts.recent_block("睡着，挂着 99+ 个唤醒，有待处理的睡眠申请", lines)
 
 
 def collect_sizes(*, plugin_cls=None) -> dict:
