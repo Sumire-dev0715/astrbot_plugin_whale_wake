@@ -224,7 +224,10 @@ def test_skip_restores_current_user_when_compression_replaces_anchor(tmp_path):
     assert message_text(context.messages[-1]) == "你好"
 
 
-@pytest.mark.parametrize("marker", ["（不回）", "（这条我选择不回）", "（这次我选择不回）"])
+@pytest.mark.parametrize("marker", [
+    "（不回）", "（这条我选择不回）", "（这次我选择不回）",
+    "（这次也不回）", "（这次我也不回复。）", " (这轮还是不回) ",
+])
 def test_model_output_of_standalone_placeholder_is_silent(tmp_path, marker):
     plugin = make_plugin(tmp_path)
     event = FakeEvent()
@@ -244,7 +247,8 @@ def test_legacy_assistant_placeholders_are_removed_from_model_context(tmp_path):
     request = FakeRequest()
     request.contexts = [
         {"role": "assistant", "content": [{"type": "text", "text": "（不回）"}]},
-        {"role": "assistant", "content": "是说（不回）吗？"},
+        {"role": "assistant", "content": "（这次也不回）"},
+        {"role": "assistant", "content": "是说（这次也不回）吗？"},
         {"role": "user", "content": "（不回）"},
     ]
     run(plugin.inject_private_guidance(FakeEvent(), request))

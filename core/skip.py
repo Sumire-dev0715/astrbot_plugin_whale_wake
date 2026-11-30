@@ -9,7 +9,12 @@ SKIP_FLAG = "_whale_skip"
 SKIP_BEGIN = "_whale_skip_begin"
 SUPPRESSED = "_whale_suppressed"
 SKIP_MARKER = "（这次我选择不回）"
-_PLACEHOLDER = re.compile(r"[（(]\s*(?:不回|这(?:次|条|轮)我选择不回)\s*[）)]")
+# Match complete stage directions only, including the wording used after repeated skips.
+_PLACEHOLDER = re.compile(
+    r"[（(]\s*(?:这(?:次|条|轮)\s*)?(?:我\s*)?"
+    r"(?:(?:也|还是|仍然|依然|选择|决定)\s*){0,2}不回(?:复)?\s*[。！!]?\s*[）)]"
+    r"[。！!]?"
+)
 # AstrBot 的 abort 收尾固定追加的两条脚手架消息
 # （tool_loop_agent_runner.py 的 USER_INTERRUPTION_REQUEST / _MESSAGE）
 ABORT_REQUEST = "Stop output."

@@ -172,10 +172,11 @@ hook_event.set_extra(skip_module.SKIP_FLAG, True)
 asyncio.run(plugin.rewrite_skip_turn(hook_event, hook_context, None))
 
 
-async def delivery_probe(should_skip, streaming, *, fail=False, fail_send=False):
+async def delivery_probe(should_skip, streaming, *, fail=False, fail_send=False, placeholder=False):
     from astrbot.core.astr_agent_run_util import run_agent
     from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
     from astrbot.core.message.message_event_result import MessageChain
+    from astrbot.core.provider.entities import LLMResponse
     from astrbot_plugin_whale_wake.core.silent_output import ENABLED, ON_REPLY_SENT
 
     assert internal.run_agent is not run_agent or hasattr(run_agent, "__wrapped__")
@@ -183,6 +184,8 @@ async def delivery_probe(should_skip, streaming, *, fail=False, fail_send=False)
     event = HookEvent()
     event.set_extra(ENABLED, True)
     event.get_platform_id = event.get_platform_name = lambda: "webchat"
+    event.get_sender_name = lambda: "测试用户"
+    event.unified_msg_origin = "webchat:FriendMessage:001"
     event.is_stopped = lambda: False
     event.trace = types.SimpleNamespace(record=lambda *args, **kwargs: None)
     event.set_result = lambda result: setattr(event, "result", result)
@@ -208,6 +211,22 @@ async def delivery_probe(should_skip, streaming, *, fail=False, fail_send=False)
         def request_stop(self):
             pass
         async def step(self):
+            if placeholder:
+                text = "（这次也不回）"
+                if streaming:
+                    for part in ("（这次", "也不回）"):
+                        yield types.SimpleNamespace(
+                            type="streaming_delta", data={"chain": MessageChain().message(part)}
+                        )
+                turn = types.SimpleNamespace(messages=[Message(role="user", content="再次打招呼")])
+                event.set_extra(skip_module.SKIP_BEGIN, skip_module.mark_begin(turn))
+                turn.messages.append(Message(role="assistant", content=text))
+                response = LLMResponse(role="assistant", completion_text=text)
+                await plugin.rewrite_skip_turn(event, turn, response)
+                assert [message.role for message in turn.messages] == ["user"]
+                assert not response.completion_text and not response.result_chain
+                self.finished = True
+                return
             yield types.SimpleNamespace(
                 type="streaming_delta" if streaming else "llm_result",
                 data={"chain": MessageChain().message("草稿")},
@@ -241,11 +260,14 @@ async def delivery_probe(should_skip, streaming, *, fail=False, fail_send=False)
     assert event.send is send
     if fail:
         assert "terminal-test-error" in event.get_result().get_plain_text()
-    assert len(confirmed) == (0 if streaming or should_skip or fail_send else 1 if fail else 2)
+    assert len(confirmed) == (0 if streaming or should_skip or fail_send or placeholder else 1 if fail else 2)
     return output
 
 assert asyncio.run(delivery_probe(True, False)) == []
 assert asyncio.run(delivery_probe(True, True)) == []
+for _ in range(3):
+    assert asyncio.run(delivery_probe(False, False, placeholder=True)) == []
+    assert asyncio.run(delivery_probe(False, True, placeholder=True)) == []
 assert asyncio.run(delivery_probe(False, False)) == ["草稿", "工具状态", "正式回复"]
 assert asyncio.run(delivery_probe(False, True)) == ["草稿", "工具状态", "正式回复"]
 assert asyncio.run(delivery_probe(False, False, fail=True)) == ["草稿", "工具状态"]
