@@ -38,6 +38,20 @@ class Handoff:
     peer_name: str
     intent: str
     reply_to_source: bool = False
+    wait_for_reply: bool = False
+    thread_id: str = ""
+    turn: int = 0
+
+
+def thread_wake_text(handoff: Handoff, reply: str) -> str:
+    """A 端收到的合成唤醒正文：B 回了就带上回传内容，没回就说没有回应。"""
+    if reply:
+        name = handoff.peer_name or "对方"
+        return (
+            f"（系统提醒）你发出的递话，{name}回传了：{reply}。"
+            f"线程 ID：{handoff.thread_id}，当前第 {handoff.turn} 轮。"
+        )
+    return f"（系统提醒）你发出的递话，对方没有回应。线程 ID：{handoff.thread_id}。"
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +296,9 @@ async def review(
                 event.set_extra(REPLY_IDS, frozenset({reply_id}))
                 req.func_tool = ToolSet(tools=[reply_tool(callback)])
             req.prompt = json.dumps(payload, ensure_ascii=False)
-            guidance = prompts.review_guidance(allow_feedback=bool(req.func_tool))
+            guidance = prompts.review_guidance(
+                allow_feedback=bool(req.func_tool), wait_for_reply=handoff.wait_for_reply,
+            )
             req.system_prompt = f"{req.system_prompt}\n\n{guidance}"
             await built.reset_coro
         finally:

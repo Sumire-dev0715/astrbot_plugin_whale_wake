@@ -83,12 +83,14 @@ from .core.store import (
     format_action_brief,
     format_action_reason,
     parse_time,
+    read_thread_reply_delay_seconds,
 )
 from .core.turn_lock import DEFAULT_LEASE, DEFAULT_WAIT_TIMEOUT, GlobalTurnLock
 from .core.wake import (
     MANUAL_WAKE_REASON,
     MAX_UNANSWERED_SENDS,
     ROUND_SCHEDULED,
+    ROUND_THREAD,
     WakeRound,
     WakeRuntime,
 )
@@ -136,6 +138,8 @@ NON_TEXT_PLACEHOLDER = "[非文字消息]"
 # whale_handoff_to_chat 等目标会话锁的短超时；J0 只要求"短超时"，5 秒是保守取值
 SEND_LOCK_TIMEOUT = 5.0
 HANDOFF_REVIEW_TIMEOUT = 60.0
+# 交接回执被接受时给模型的回执；_review_handoff 靠它确认 B 这一轮回传了内容
+HANDOFF_REPLY_ACCEPTED = "反馈已留给来源下次真实模型回合。"
 SLEEP_OWNER_EXTRA = "whale_sleep_pipeline_owner"
 # 主动发消息写进历史时的开头标记（PLAN 3.13.6）
 PROACTIVE_HISTORY_PREFIX = "（主动发的）"
@@ -1068,7 +1072,7 @@ class WhaleWakePlugin(Star):
             ):
                 return unavailable
             if self.store.answer_handoff(request_id, platform_id, target_umo, source_umo, intent):
-                return "反馈已留给来源下次真实模型回合。"
+                return HANDOFF_REPLY_ACCEPTED
         except Exception:  # noqa: BLE001 - do not disclose endpoints or feedback in logs
             logger.warning(LOG_PREFIX + "写入待交接反馈失败")
         return unavailable
@@ -1099,6 +1103,21 @@ class WhaleWakePlugin(Star):
     async def _review_handoff(self, handoff: handoffs.Handoff, reply_id: str) -> None:
         platform_id, target_umo = handoff.platform_id, handoff.target_umo
         self.wake_runtime.sleep_requests.track(platform_id, target_umo)
+        replies: list[str] = []
+
+        async def capture_reply(event, reply_to_handoff="", intent=""):
+            result = await self._restricted_handoff_reply(event, reply_to_handoff, intent)
+            if result == HANDOFF_REPLY_ACCEPTED:
+                replies.append(intent.strip())
+            return result
+
+        await self._run_handoff_review(handoff, reply_id, capture_reply)
+        if handoff.wait_for_reply and not self._handoff_closed:
+            await self._finish_thread_round(handoff, replies[0] if replies else "")
+
+    async def _run_handoff_review(self, handoff: handoffs.Handoff, reply_id: str, callback) -> None:
+        """评一轮 B 的交接并处理结果；异常与锁的收尾和原来一致。"""
+        platform_id, target_umo = handoff.platform_id, handoff.target_umo
         try:
             if not await self.turn_lock.enter_platform(platform_id):
                 return
@@ -1113,7 +1132,7 @@ class WhaleWakePlugin(Star):
                 async with deadline:
                     if not await self._handoff_may_review_or_send(handoff):
                         return
-                    review_args = {"reply_id": reply_id, "callback": self._restricted_handoff_reply} if reply_id else {}
+                    review_args = {"reply_id": reply_id, "callback": callback} if reply_id else {}
                     decision, platform_name = await handoffs.review(
                         self.context, handoff, self._self_id_for(platform_id), **review_args,
                     )
@@ -1131,6 +1150,51 @@ class WhaleWakePlugin(Star):
             logger.warning(LOG_PREFIX + f"目标会话交接处理失败（{type(exc).__name__}）")
         finally:
             self.turn_lock.release_current()
+
+    async def _finish_thread_round(self, handoff: handoffs.Handoff, reply: str) -> None:
+        """评估结束后收尾一条递话线程：记下 B 的回传，隔一会儿再触发 A 的下一轮。
+
+        等待放在目标会话锁之外，一条线程不会把别处的私聊堵住；取消时直接
+        向上抛，不投递半截通知。
+        """
+        # 目标会话这一轮已经评完，别让后面的等待继续占着 B 的主动消息名额。
+        self.wake_runtime.release_proactive(
+            handoff.platform_id, handoff.target_umo, token=handoff
+        )
+        if reply and handoff.thread_id:
+            try:
+                self.store.write_thread_message(
+                    handoff.thread_id,
+                    handoff.platform_id,
+                    handoff.target_umo,
+                    handoff.source_umo,
+                    handoff.turn + 1,
+                    reply,
+                )
+            except Exception:  # noqa: BLE001 - 线程写不进去也要把结果告诉 A
+                logger.warning(LOG_PREFIX + "写入递话线程失败")
+        try:
+            await asyncio.sleep(read_thread_reply_delay_seconds(self.config))
+        except asyncio.CancelledError:
+            raise
+        if self._handoff_closed or handoffs.cancellation_requested():
+            return
+        source_id = handoff.source_umo.removeprefix(
+            f"{handoff.platform_id}:FriendMessage:"
+        )
+        wake_round = WakeRound(
+            platform_id=handoff.platform_id,
+            umo=handoff.source_umo,
+            sender_id=source_id,
+            peer_name=self._peer_name(handoff.platform_id, source_id),
+            text=handoffs.thread_wake_text(handoff, reply),
+            kind=ROUND_THREAD,
+        )
+        try:
+            if not await self._commit_wake_round(wake_round):
+                logger.warning(LOG_PREFIX + "递话线程的下一轮没能投递")
+        except Exception:  # noqa: BLE001 - 投不出去只记日志，别拖垮整条交接
+            logger.warning(LOG_PREFIX + "递话线程的合成唤醒投递失败")
 
     def _close_handoff_reply(self, reply_id: str) -> None:
         try:

@@ -112,6 +112,8 @@ WAKE_MISSED_REASON = "错过的唤醒，补发一次"
 ROUND_UNREAD = "unread"
 ROUND_MANUAL = "manual"
 ROUND_SCHEDULED = "scheduled"
+# 递话线程的下一轮：由评估任务结束后直接投递，没有未读或待唤醒记录
+ROUND_THREAD = "thread"
 
 
 @dataclass(frozen=True)
@@ -332,7 +334,8 @@ class WakeRuntime:
 
     def prepare_round(self, wake_round: WakeRound) -> bool:
         """Reject stale retries and protect a request preparing to enter the agent."""
-        if wake_round.kind == ROUND_SCHEDULED:
+        if wake_round.kind in (ROUND_SCHEDULED, ROUND_THREAD):
+            # 这两类没有未读快照可查，投递时也没有 inflight 登记。
             return True
         if not self._round_is_current(wake_round) or self.is_sleeping(wake_round.platform_id):
             return False
@@ -350,7 +353,7 @@ class WakeRuntime:
 
     async def round_started(self, wake_round: WakeRound) -> bool:
         """Acknowledge a wake round once it starts and preserve any later arrivals."""
-        if wake_round.kind == ROUND_SCHEDULED:
+        if wake_round.kind in (ROUND_SCHEDULED, ROUND_THREAD):
             return True
         async with self._wake_lock:
             if not self._round_is_current(wake_round):
