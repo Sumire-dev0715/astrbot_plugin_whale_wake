@@ -23,7 +23,9 @@ import types
 
 from astrbot.api.event import MessageChain, filter
 from astrbot.api.message_components import Plain
-from astrbot.api.star import Context
+from astrbot.api.platform import MessageMember
+from astrbot.api.provider import ProviderRequest
+from astrbot.api.star import Context, StarTools
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.provider.entities import LLMResponse
@@ -86,6 +88,9 @@ class OfflineProvider:
         self.provider_config = {"id": "offline", "max_context_tokens": 32000}
         self.calls = []
         self.decision = "send"
+        self.answer = False
+        self.later = False
+        self.later_calls = 0
 
     async def text_chat(self, *, contexts, func_tool, session_id, **kwargs):
         self.calls.append({
@@ -93,6 +98,38 @@ class OfflineProvider:
             "without_tools": func_tool is None or not func_tool.tools,
             "contexts": [part.model_dump() for part in contexts],
         })
+        if self.later:
+            assert func_tool.names() == ["whale_skip_reply", "whale_handoff_to_chat"]
+            self.later_calls += 1
+            if self.later_calls == 1:
+                parts = self.calls[-1]["contexts"][-1]["content"]
+                data = next(json.loads(p["text"].split("\n", 1)[1]) for p in parts
+                            if p.get("text", "").startswith(prompts.DEFERRED_MARKER))
+                [note] = data
+                return LLMResponse(
+                    role="assistant", completion_text="工具轮草稿不发送",
+                    tools_call_name=["whale_handoff_to_chat", "whale_handoff_to_chat"],
+                    tools_call_args=[{"target": "300", "intent": "错误用法"},
+                                     {"reply_to_handoff": note["reply_to_handoff"], "intent": "延迟反馈"}],
+                    tools_call_ids=["outgoing", "later-reply"],
+                )
+            return LLMResponse(role="assistant", completion_text="给目标的正常回复")
+        if self.answer and func_tool:
+            [tool] = func_tool.tools
+            assert tool.name == "whale_handoff_to_chat"
+            assert set(tool.parameters["properties"]) == {"reply_to_handoff", "intent"}
+            parts = self.calls[-1]["contexts"][-1]["content"]
+            data = next(json.loads(p["text"]) for p in parts if p.get("text", "").startswith('{"handoff_intent"'))
+            reply_id = data["reply_to_handoff"]
+            assert len(reply_id) == 32
+            return LLMResponse(
+                role="assistant", completion_text="工具轮草稿不发送",
+                tools_call_name=[tool.name, tool.name, "send_message_to_user"],
+                tools_call_args=[{"reply_to_handoff": reply_id, "intent": "给来源的反馈"},
+                                 {"reply_to_handoff": reply_id, "intent": "重复尝试"},
+                                 {"message": "越权发送"}],
+                tools_call_ids=["first", "duplicate", "foreign"],
+            )
         raw = json.dumps({
             "decision": self.decision, "message": REPLY if self.decision == "send" else "",
             "reason": "目标模型的决定原因",
@@ -232,13 +269,78 @@ async def probe_lock_timeout():
         await task
 
 
+async def deferred_probe(plugin, context):
+    from astrbot.core.astr_agent_run_util import run_agent
+    from astrbot.core.astr_main_agent import MainAgentBuildConfig, build_main_agent
+    from astrbot.core.agent.message import dump_messages_with_checkpoints
+    from astrbot.core.platform.astr_message_event import event_context
+
+    receipt = await plugin.whale_handoff_to_chat(
+        FakeEvent(), "200", INTENT, mode="later", reply_to_source=True,
+    )
+    assert "已交接" in receipt
+    assert not plugin._handoff_tasks
+    target = await StarTools.create_message(
+        type="FriendMessage", self_id="10000", session_id="200",
+        sender=MessageMember(user_id="200"),
+        message=[Plain(text="目标的真实消息")], message_str="目标的真实消息",
+    )
+    event = context.adapter.create_event(target)
+    sent = []
+
+    async def send(chain):
+        sent.append(chain.get_plain_text())
+
+    context.provider.later = True
+    event.send = send
+    await plugin.gate_blocked(event)
+    with event_context(event):
+        built = await build_main_agent(
+            event=event, plugin_context=context,
+            config=MainAgentBuildConfig(tool_call_timeout=10, streaming_response=False),
+            apply_reset=False,
+        )
+        req = built.provider_request
+        req.func_tool = llm_tools.get_full_tool_set()
+        await plugin.inject_private_guidance(event, req)
+        await plugin.inject_deferred_handoffs(event, req)
+        await built.reset_coro
+        runner = built.agent_runner
+
+        class DirectHooks:
+            async def on_agent_begin(self, run_context):
+                await plugin.remember_turn_start(event, run_context)
+
+            async def on_agent_done(self, run_context, response):
+                await plugin.settle_deferred_handoffs(event, run_context, response)
+                await plugin.rewrite_skip_turn(event, run_context, response)
+
+            async def on_tool_start(self, *args):
+                pass
+
+            async def on_tool_end(self, *args):
+                pass
+
+        runner.agent_hooks = DirectHooks()
+        async for chain in run_agent(runner, show_tool_use=True, show_tool_call_result=True):
+            if chain:
+                await event.send(chain)
+    assert sent == ["给目标的正常回复"]
+    saved = str(dump_messages_with_checkpoints(runner.run_context.messages))
+    assert "延迟反馈" not in saved and "工具轮草稿" not in saved and "reply_to_handoff" not in saved
+    _, notes = plugin.store.claim_handoffs("aiocqhttp", SOURCE)
+    assert [(n.note, n.is_feedback, n.reply_to_handoff) for n in notes] == [("延迟反馈", True, "")]
+    assert not plugin._handoff_tasks
+    del context.provider.calls[-2:]
+
+
 async def main():
     global mark_memory_ready
     context = FakeContext()
     plugin = WhaleWakePlugin(context, {})
 
     async def llm_enabled(umo):
-        assert umo == TARGET
+        assert umo in (TARGET, SOURCE)
         return True
 
     async def plugin_enabled(umo, name):
@@ -249,8 +351,8 @@ async def main():
     SessionServiceManager.is_llm_enabled_for_session = staticmethod(llm_enabled)
     SessionPluginManager.is_plugin_enabled_for_session = staticmethod(plugin_enabled)
 
-    async def submit():
-        receipt = await plugin.whale_handoff_to_chat(FakeEvent(), "200", INTENT)
+    async def submit(*, reply_to_source=False):
+        receipt = await plugin.whale_handoff_to_chat(FakeEvent(), "200", INTENT, reply_to_source=reply_to_source)
         await asyncio.wait_for(asyncio.gather(*tuple(plugin._handoff_tasks)), 5)
         return receipt
 
@@ -259,10 +361,34 @@ async def main():
     assert "已交接" in await submit()
     mark_memory_ready = False
     assert "已交接" in await submit()
+    mark_memory_ready = True
+    context.provider.answer = True
+    for decision in ("skip", "send"):
+        context.provider.decision = decision
+        assert "已交接" in await submit(reply_to_source=True)
+        source = await StarTools.create_message(
+            type="FriendMessage", self_id="10000", session_id="123",
+            sender=MessageMember(user_id="123"),
+            message=[Plain(text="下一条")], message_str="下一条",
+        )
+        event = context.adapter.create_event(source)
+        request = ProviderRequest(prompt="下一条")
+        assert plugin.store.claim_handoffs("aiocqhttp", TARGET) == ("", [])
+        await plugin.inject_deferred_handoffs(event, request)
+        assert not request.extra_user_content_parts
+        await plugin.gate_blocked(event)
+        await plugin.inject_deferred_handoffs(event, request)
+        [part] = request.extra_user_content_parts
+        assert part["_no_save"] and "给来源的反馈" in part["text"] and "重复尝试" not in part["text"]
+        assert "reply_to_handoff" not in part["text"]
+        await plugin.settle_deferred_handoffs(event, None, LLMResponse(role="assistant", completion_text="处理完成"))
+    assert len(context.sent) == 2
+    streak = plugin.wake_runtime.proactive_streak("aiocqhttp", TARGET)
+    await deferred_probe(plugin, context)
     history = context.conversation_manager.history
-    for call in context.provider.calls:
+    for index, call in enumerate(context.provider.calls):
         assert any(
-            prompts.review_guidance() in message["content"]
+            prompts.review_guidance(allow_feedback=index >= 2) in message["content"]
             for message in call["contexts"] if message["role"] == "system"
         )
     print(
@@ -276,7 +402,7 @@ async def main():
                 "provider_calls": context.provider.calls,
                 "hooks": seen_hooks,
                 "adapter_outputs": len(context.adapter.outputs),
-                "streak": plugin.wake_runtime.proactive_streak("aiocqhttp", TARGET),
+                "streak": streak,
                 "routes": context.routes,
                 "timeout": await probe_lock_timeout(),
             },
@@ -340,19 +466,17 @@ def test_whale_handoff_to_chat_with_real_session_lock():
 
     assert "已交接" in payload["reply"], payload
     target = "aiocqhttp:FriendMessage:200"
-    assert payload["sent"] == [[target, "你好。再见！"]], completed.stdout + completed.stderr
-    assert payload["history"] == [
-        {"role": "user", "content": "目标私聊的既有历史"},
+    assert payload["sent"] == [[target, "你好。再见！"]] * 2, completed.stdout + completed.stderr
+    assert payload["history"] == [{"role": "user", "content": "目标私聊的既有历史"}] + [
         {"role": "assistant", "content": [{"type": "text", "text": "（主动发的）你好。再见！"}]},
-    ]
+    ] * 2
     assert payload["source_history"] == [{"role": "user", "content": "来源私聊的保密历史"}]
-    assert payload["hooks"] == [[target, "有一件可分享的事", True]] * 3
+    assert payload["hooks"] == [[target, "有一件可分享的事", True]] * 5
     assert payload["adapter_outputs"] == 0
-    assert payload["streak"] == 1
-    assert len(payload["provider_calls"]) == 2
+    assert payload["streak"] == 2
+    assert [call["without_tools"] for call in payload["provider_calls"]] == [True, True, False, True, False, True]
     for call in payload["provider_calls"]:
         assert call["session_id"] == target
-        assert call["without_tools"] is True
         rendered = json.dumps(call["contexts"], ensure_ascii=False)
         assert "目标私聊的既有历史" in rendered
         assert "目标私聊的人设" in rendered

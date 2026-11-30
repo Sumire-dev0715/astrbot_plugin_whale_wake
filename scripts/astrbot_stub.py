@@ -29,6 +29,14 @@ PLUGIN_PACKAGE = "whale_wake_under_test"
 _installed = False
 
 
+class FunctionTool:
+    def __init__(self, *, name, description, parameters, handler=None):
+        self.name = name
+        self.description = description
+        self.parameters = parameters
+        self.handler = handler
+
+
 class ToolSet:
     """AstrBot ``ToolSet`` 的最小替身：按名字增删查工具。"""
 
@@ -138,6 +146,8 @@ def _build_modules() -> None:
         api.AstrBotConfig = dict
     if not hasattr(api, "ToolSet"):
         api.ToolSet = ToolSet
+    if not hasattr(api, "FunctionTool"):
+        api.FunctionTool = FunctionTool
 
     event_mod = sys.modules.get("astrbot.api.event")
     if event_mod is None:

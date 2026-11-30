@@ -9,7 +9,7 @@
   状态取「睡着，挂着 99+ 个唤醒，有待处理的睡眠申请」。实际块不会比它更长。
 
 ``total`` = 说明 + 全部工具声明 + 近况块，上限 1200 字。
-交接评估使用独立请求，其固定说明 ``review_guidance`` 单独计量，上限 400 字。
+交接评估使用独立请求，其固定说明与回执工具声明合计上限 400 字。
 任一预算超出时脚本返回 1。
 
 用法：
@@ -130,6 +130,12 @@ def collect_sizes(*, plugin_cls=None) -> dict:
 
     guidance = len(prompts.guidance())
     review_guidance = len(prompts.review_guidance(allow_feedback=True))
+    handoff = astrbot_stub.import_core("handoff")
+    callback = handoff.reply_tool(None)
+    callback_size = len(callback.name) + len(callback.description) + sum(
+        len(prop["description"]) for prop in callback.parameters["properties"].values()
+    )
+    review_total = review_guidance + callback_size
     recent = len(worst_case_recent())
     tools = _tool_docs(plugin_cls)
     tool_total = sum(sum(item.values()) for item in tools.values())
@@ -143,7 +149,8 @@ def collect_sizes(*, plugin_cls=None) -> dict:
         "within_limit": total <= LIMIT,
         "limit": LIMIT,
         "review_guidance": review_guidance,
-        "review_within_limit": review_guidance <= REVIEW_LIMIT,
+        "review_total": review_total,
+        "review_within_limit": review_total <= REVIEW_LIMIT,
         "review_limit": REVIEW_LIMIT,
     }
 
@@ -157,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             json.dumps(
                 {key: sizes[key] for key in (
-                    "total", "within_limit", "review_guidance", "review_limit", "review_within_limit"
+                    "total", "within_limit", "review_guidance", "review_total", "review_limit", "review_within_limit"
                 )},
                 ensure_ascii=False,
             )
@@ -176,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{'通过' if sizes['within_limit'] else '超出'}）"
         )
         print(
-            f"交接评估说明：{sizes['review_guidance']} 字（上限 {sizes['review_limit']}，"
+            f"交接评估说明与回执工具：{sizes['review_total']} 字（上限 {sizes['review_limit']}，"
             f"{'通过' if sizes['review_within_limit'] else '超出'}）"
         )
     return 0 if sizes["within_limit"] and sizes["review_within_limit"] else 1

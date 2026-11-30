@@ -7,6 +7,7 @@ import json
 from contextlib import aclosing
 from dataclasses import dataclass
 
+from astrbot.api import FunctionTool, ToolSet
 from astrbot.api.message_components import Plain
 from astrbot.api.platform import MessageMember, MessageType
 from astrbot.api.star import StarTools
@@ -22,6 +23,8 @@ DEFERRED_SEEN = "whale_wake_handoff_deferred_seen"
 DEFERRED_ACTIVE = "whale_wake_handoff_deferred_active"
 DEFERRED_CLAIM = "whale_wake_handoff_deferred_claim"
 DEFERRED_SKIP = "whale_wake_handoff_deferred_skip"
+REPLY_IDS = "whale_wake_handoff_reply_ids"
+TOOL_NAME = "whale_handoff_to_chat"
 MEMORY_READY = "whale_wake_handoff_memory_ready"
 MEMORY_PLUGIN = "astrbot_plugin_memory_pod"
 LEGACY_MEMORY_PLUGIN = "astrbot_plugin_memory_beyond"
@@ -35,14 +38,53 @@ class Handoff:
     sender_id: str
     peer_name: str
     intent: str
-    allow_feedback: bool = False
+    reply_to_source: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class Decision:
     message: str
     reason: str
-    feedback: str = ""
+
+
+def reply_tool(callback) -> FunctionTool:
+    """Expose only the callback operation of the registered handoff function."""
+    return FunctionTool(
+        name=TOOL_NAME,
+        description="可选：把可分享的简短反馈留给来源下次真实回合，不对用户发送。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "reply_to_handoff": {"type": "string", "description": "资料中的回执 ID"},
+                "intent": {"type": "string", "description": "仅来源可知的反馈，最多 300 字"},
+            },
+            "required": ["reply_to_handoff", "intent"],
+            "additionalProperties": False,
+        },
+        handler=callback,
+    )
+
+
+def discard_reply_tool_history(run_context, begin) -> None:
+    """Drop this round's tool exchanges before AstrBot saves the conversation."""
+    messages = getattr(run_context, "messages", None)
+    if not isinstance(messages, list):
+        return
+    # The final assistant reply follows the tool exchange. Keep that reply and
+    # the incoming user message while dropping tool arguments and draft text.
+    current = len(messages)
+    while current and getattr(messages[current - 1], "role", None) != "user":
+        current -= 1
+    if current == 0 and begin is not None:
+        original = {id(message) for message in begin.original}
+    else:
+        original = set()
+    messages[current:] = [
+        message for message in messages[current:]
+        if id(message) in original or (
+            getattr(message, "role", None) != "tool" and not getattr(message, "tool_calls", None)
+        )
+    ]
 
 
 def _unique_fields(pairs):
@@ -52,7 +94,7 @@ def _unique_fields(pairs):
     return fields
 
 
-def accepted_decision(response, *, allow_feedback: bool = False) -> Decision | None:
+def accepted_decision(response) -> Decision | None:
     """Accept only an explicit plain-text decision with bounded fields."""
     if getattr(response, "role", None) != "assistant" or getattr(response, "tools_call_name", None):
         return None
@@ -62,27 +104,23 @@ def accepted_decision(response, *, allow_feedback: bool = False) -> Decision | N
         if not isinstance(parts, (list, tuple)) or any(not isinstance(part, Plain) for part in parts):
             return None
     raw = getattr(response, "completion_text", None)
-    if not isinstance(raw, str) or len(raw) > (MAX_REPLY_CHARS + MAX_FEEDBACK_CHARS + 200) * 12 + 128:
+    if not isinstance(raw, str) or len(raw) > (MAX_REPLY_CHARS + 200) * 12 + 128:
         return None
     try:
         fields = json.loads(raw, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(fields, dict) or set(fields) not in (
-        {"decision", "message", "reason"}, {"decision", "message", "reason", "feedback"},
-    ):
+    if not isinstance(fields, dict) or set(fields) != {"decision", "message", "reason"}:
         return None
-    message, reason, feedback = fields["message"], fields["reason"], fields.get("feedback", "")
-    if not all(isinstance(field, str) for field in (message, reason, feedback)):
+    message, reason = fields["message"], fields["reason"]
+    if not isinstance(message, str) or not isinstance(reason, str):
         return None
-    message, reason, feedback = message.strip(), reason.strip(), feedback.strip()
+    message, reason = message.strip(), reason.strip()
     if not reason or len(reason) > 200 or len(message) > MAX_REPLY_CHARS:
-        return None
-    if len(feedback) > MAX_FEEDBACK_CHARS or (feedback and not allow_feedback):
         return None
     choice = fields["decision"]
     if (choice == "send" and message) or (choice == "skip" and not message):
-        return Decision(message, reason, feedback)
+        return Decision(message, reason)
     return None
 
 
@@ -113,7 +151,9 @@ def cancellation_requested() -> bool:
     return task is not None and bool(task.cancelling())
 
 
-async def review(context, handoff: Handoff, self_id: str) -> tuple[Decision | None, str]:
+async def review(
+    context, handoff: Handoff, self_id: str, *, reply_id: str = "", callback=None,
+) -> tuple[Decision | None, str]:
     # These framework services are isolated here so a runtime API change cannot
     # affect ordinary chat, scheduled wake-ups, or plugin loading.
     from astrbot.core.astr_agent_hooks import EmptyAgentHooks
@@ -216,8 +256,13 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[Decision | No
             if stopped or (memory_expected and not event.get_extra(MEMORY_READY)):
                 return None, ""
             req.func_tool = None
-            req.prompt = json.dumps({"handoff_intent": handoff.intent}, ensure_ascii=False)
-            guidance = prompts.review_guidance(allow_feedback=handoff.allow_feedback)
+            payload = {"handoff_intent": handoff.intent}
+            if reply_id and callback is not None:
+                payload["reply_to_handoff"] = reply_id
+                event.set_extra(REPLY_IDS, frozenset({reply_id}))
+                req.func_tool = ToolSet(tools=[reply_tool(callback)])
+            req.prompt = json.dumps(payload, ensure_ascii=False)
+            guidance = prompts.review_guidance(allow_feedback=bool(req.func_tool))
             req.system_prompt = f"{req.system_prompt}\n\n{guidance}"
             await built.reset_coro
         finally:
@@ -233,7 +278,13 @@ async def review(context, handoff: Handoff, self_id: str) -> tuple[Decision | No
         async with aclosing(runner.step()) as steps:
             async for _ in steps:
                 pass
+        if req.func_tool is not None and not runner.done() and not runner.was_aborted():
+            # Resolve send/skip on a separate, tool-free step after the optional callback.
+            req.func_tool = None
+            async with aclosing(runner.step()) as steps:
+                async for _ in steps:
+                    pass
         if not runner.done() or runner.was_aborted():
             return None, ""
-        decision = accepted_decision(runner.get_final_llm_resp(), allow_feedback=handoff.allow_feedback)
+        decision = accepted_decision(runner.get_final_llm_resp())
         return decision, event.get_platform_name()

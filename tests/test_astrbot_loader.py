@@ -416,10 +416,10 @@ def test_astrbot_loads_plugin_and_registers_eight_tools():
     properties = parameters["whale_handoff_to_chat"]["properties"]
     assert {name: spec["type"] for name, spec in properties.items()} == {
         "target": "string", "intent": "string", "reason": "string",
-        "mode": "string", "reply_to_source": "boolean",
+        "mode": "string", "reply_to_source": "boolean", "reply_to_handoff": "string",
     }
-    assert "mode" not in parameters["whale_handoff_to_chat"].get("required", [])
-    assert "reply_to_source" not in parameters["whale_handoff_to_chat"].get("required", [])
+    for optional in ("mode", "reply_to_source", "reply_to_handoff"):
+        assert optional not in parameters["whale_handoff_to_chat"].get("required", [])
     assert "ASCII 数字 0–9" in properties["target"]["description"]
     assert payload["loaded"] is True
     assert payload["hooks"] == EXPECTED_HOOKS

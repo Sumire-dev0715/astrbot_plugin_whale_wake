@@ -38,7 +38,7 @@ def test_collect_sizes_has_required_fields():
     assert sizes["total"] <= 1200
     assert sizes["limit"] == 1200
     assert sizes["review_guidance"] == len(prompts.review_guidance(allow_feedback=True)) > 0
-    assert sizes["review_guidance"] <= sizes["review_limit"] == 400
+    assert sizes["review_guidance"] < sizes["review_total"] <= sizes["review_limit"] == 400
     assert sizes["review_within_limit"] is True
 
 
@@ -78,11 +78,11 @@ def test_cli_json_output():
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert set(payload) == {
-        "total", "within_limit", "review_guidance", "review_limit", "review_within_limit"
+        "total", "within_limit", "review_guidance", "review_total", "review_limit", "review_within_limit"
     }
     assert payload["total"] <= 1200
     assert payload["within_limit"] is True
-    assert payload["review_guidance"] <= payload["review_limit"] == 400
+    assert payload["review_guidance"] < payload["review_total"] <= payload["review_limit"] == 400
     assert payload["review_within_limit"] is True
 
 
