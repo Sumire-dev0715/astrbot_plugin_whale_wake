@@ -546,7 +546,8 @@ class StateStore:
         """删掉超过 ``keep_days`` 天的行动记录，返回删除条数。
 
         加载时由 main.py 在 init() 之后再调用，不阻塞启动；0 或负数表示
-        永久保留。删除放到线程里执行，记录多时也不卡事件循环。
+        永久保留。每批删除放到线程里执行，批与批之间回到事件循环；卸载时
+        取消协程只会停掉下一批，不会让工作线程把整段积压跑完。
         """
         try:
             days = int(float(keep_days))
@@ -554,23 +555,24 @@ class StateStore:
             return 0
         if days <= ACTION_KEEP_FOREVER:
             return 0
-        return await asyncio.to_thread(self._purge_old_actions, days)
-
-    def _purge_old_actions(self, keep_days: int) -> int:
-        cutoff = time.time() - keep_days * 24 * 60 * 60
+        cutoff = time.time() - days * 24 * 60 * 60
         removed = 0
+        while True:
+            count = await asyncio.to_thread(self._purge_old_actions_batch, cutoff)
+            removed += int(count)
+            if count < PURGE_BATCH_SIZE:
+                return removed
+
+    def _purge_old_actions_batch(self, cutoff: float) -> int:
+        """删一批超龄记录；调用方按批数循环，取消协程时最多再跑完这一批。"""
         with closing(self._connect()) as conn:
-            while True:
-                cursor = conn.execute(
-                    "DELETE FROM actions WHERE id IN "
-                    "(SELECT id FROM actions WHERE ts < ? LIMIT ?)",
-                    (cutoff, PURGE_BATCH_SIZE),
-                )
-                conn.commit()
-                removed += int(cursor.rowcount)
-                if cursor.rowcount < PURGE_BATCH_SIZE:
-                    break
-        return removed
+            cursor = conn.execute(
+                "DELETE FROM actions WHERE id IN "
+                "(SELECT id FROM actions WHERE ts < ? LIMIT ?)",
+                (cutoff, PURGE_BATCH_SIZE),
+            )
+            conn.commit()
+            return int(cursor.rowcount)
 
     # -------------------------------------------------------- 行动记录
 

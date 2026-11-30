@@ -4,6 +4,8 @@ MARKER = "[鲸醒]"
 RECENT_MARKER = "[鲸醒近况]"
 DEFERRED_MARKER = "[鲸醒待交接资料]"
 THREAD_MARKER = "（本次递话的完整记录）"
+# 线程唤醒正文的固定开头；同一事件的重复请求据此去重
+THREAD_WAKE_MARKER = "（系统提醒）你发出的递话"
 # 线程历史注入块的上限；超出时从最旧的往前截断（PLAN 3.14.1）
 MAX_THREAD_HISTORY_CHARS = 2000
 
@@ -37,12 +39,12 @@ def review_guidance(*, allow_feedback: bool = False, wait_for_reply: bool = Fals
     return guidance
 
 
-def thread_history_block(messages, *, initiator_umo: str = "") -> str:
+def thread_history_block(messages, *, reader_umo: str = "") -> str:
     """把一条递话线程压成注入块；合计不超过 2000 字，超出时丢掉最旧的。
 
-    ``initiator_umo`` 是线程发起方的会话；不传时用第一条消息的来源。
-    每条按发送方向标成「发起方 → 对方」或「对方 → 发起方」，没有内容的
-    消息跳过。返回空串表示不注入。
+    ``reader_umo`` 是正在读这个块的会话；方向按读者视角标成「我 → 对方」
+    或「对方 → 我」，不猜线程最初由谁发起。不传时把第一条消息的来源当读者。
+    没有内容的消息跳过。返回空串表示不注入。
     """
     entries = [
         message for message in messages or ()
@@ -50,14 +52,14 @@ def thread_history_block(messages, *, initiator_umo: str = "") -> str:
     ]
     if not entries:
         return ""
-    initiator = initiator_umo or getattr(entries[0], "source_umo", "")
+    reader = reader_umo or getattr(entries[0], "source_umo", "")
     lines = []
     for message in entries:
         content = " ".join(str(message.content or "").split())
         direction = (
-            "发起方 → 对方"
-            if getattr(message, "source_umo", "") == initiator
-            else "对方 → 发起方"
+            "我 → 对方"
+            if getattr(message, "source_umo", "") == reader
+            else "对方 → 我"
         )
         lines.append(f"{direction}：{content}")
     kept: list[str] = []

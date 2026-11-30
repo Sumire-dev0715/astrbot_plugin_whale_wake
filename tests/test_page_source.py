@@ -72,6 +72,13 @@ def test_page_title_is_localized():
         assert data["pages"]["wake"]["title"]
 
 
+def test_actions_panel_shows_the_retention_hint_when_limited():
+    """PLAN 3.14.2：设了 action_keep_days 上限时，行动记录面板要提示只显示近 N 天。"""
+    source = _page("app.js")
+    assert "data.keepDays" in source
+    assert "仅显示近 " in source
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="没有 node")
 def test_every_js_file_passes_node_check():
     for name in SCRIPT_ORDER:

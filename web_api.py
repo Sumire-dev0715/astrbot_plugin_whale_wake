@@ -36,6 +36,7 @@ from .core.store import (
     ActionRecord,
     format_ts,
     parse_time,
+    read_action_keep_days,
 )
 
 if TYPE_CHECKING:
@@ -252,5 +253,7 @@ class WakeDashboard:
                 "records": [_action_info(record) for record in records],
                 "labels": ACTION_LABELS,
                 "limit": limit,
+                # 页面据此显示「仅显示近 N 天」；0 表示永久保留
+                "keepDays": read_action_keep_days(self.plugin.config),
             }
         )

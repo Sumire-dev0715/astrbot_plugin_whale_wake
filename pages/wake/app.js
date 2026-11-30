@@ -13,6 +13,7 @@
     overviewError: "",
     actions: null,
     actionError: "",
+    actionKeepDays: 0,
     labels: {},
     filters: { start: "", end: "", action: "", limit: "20" },
     confirm: null
@@ -87,6 +88,7 @@
     try {
       var data = await apiGet("actions", Object.assign({}, state.filters));
       state.actions = (data && data.records) || [];
+      state.actionKeepDays = data && typeof data.keepDays === "number" ? data.keepDays : 0;
       if (data && data.labels) {
         state.labels = data.labels;
       }
@@ -418,8 +420,12 @@
     var count = state.actions ? state.actions.length : null;
     var loading = state.loading || state.filtering;
     var emptyText = state.actions ? "没有符合条件的记录。" : (loading ? "加载中…" : "暂时无法读取记录。");
+    var hint = "记录操作人、对方 QQ 号及行动结果。";
+    if (state.actionKeepDays > 0) {
+      hint += "仅显示近 " + state.actionKeepDays + " 天。";
+    }
     return h("section", { class: "panel actions-panel", "aria-labelledby": "actions-heading" }, [
-      panelHeading("actions-heading", "行动记录", "history", count, "记录操作人、对方 QQ 号及行动结果。"),
+      panelHeading("actions-heading", "行动记录", "history", count, hint),
       renderFilters(),
       state.actionError && h("div", { class: "notice", role: "alert" }, [state.actionError]),
       h("div", { class: "action-results", "aria-busy": String(loading) }, [count

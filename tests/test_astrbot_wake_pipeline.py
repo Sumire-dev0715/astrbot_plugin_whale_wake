@@ -28,12 +28,22 @@ import inspect
 import json
 import sys
 import types
+from contextlib import aclosing
 
 from astrbot.api import FunctionTool, ToolSet
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import StarTools
-from astrbot.core.agent.message import bind_checkpoint_messages, dump_messages_with_checkpoints
+from astrbot.core.agent.context.compressor import LLMSummaryCompressor
+from astrbot.core.agent.context.token_counter import EstimateTokenCounter
+from astrbot.core.agent.message import (
+    Message,
+    bind_checkpoint_messages,
+    dump_messages_with_checkpoints,
+)
+from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core import astr_main_agent
+from astrbot.core.astr_agent_context import AstrAgentContext
+from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
 from astrbot.core.config.default import DEFAULT_CONFIG
 from astrbot.core.message.components import Plain
 from astrbot.core.pipeline.context_utils import call_event_hook
@@ -46,6 +56,7 @@ from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.astrbot_message import MessageMember
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.platform_metadata import PlatformMetadata
+from astrbot.core.star.context import Context as StarContext
 from astrbot.core.star.star import star_map
 from astrbot.core.star.star_handler import EventType, star_handlers_registry
 
@@ -53,6 +64,7 @@ package = types.ModuleType("astrbot_plugin_whale_wake")
 package.__path__ = ["/plugin"]
 sys.modules["astrbot_plugin_whale_wake"] = package
 import astrbot_plugin_whale_wake.main as plugin_main  # noqa: E402
+from astrbot_plugin_whale_wake.core import handoff as plugin_handoffs  # noqa: E402
 
 star_map["astrbot_plugin_whale_wake.main"] = types.SimpleNamespace(
     name="astrbot_plugin_whale_wake",
@@ -211,6 +223,108 @@ async def main():
     next_req = ProviderRequest(prompt="下一条真实消息")
     await call_event_hook(next_event, EventType.OnLLMRequestEvent, next_req)
     assert deferred_note not in str(next_req.extra_user_content_parts)
+
+    # 线程唤醒 + LLM 压缩：提醒只能留在本轮临时内容里，摘要不能把 B 的
+    # 回传带进来源会话历史，也不能留下一条空的 user 消息（PLAN 3.14.1）。
+    thread_text = "（系统提醒）你发出的递话，小林回传了：这是B的私密回传"
+    thread_round = plugin_main.WakeRound(
+        platform_id="Bot-A",
+        umo="Bot-A:FriendMessage:123",
+        sender_id="123",
+        peer_name="小林",
+        text=thread_text,
+        kind=plugin_main.ROUND_THREAD,
+        thread_id="thread-compress",
+    )
+    assert await plugin._commit_wake_round(thread_round)
+    thread_event = COMMITTED[-1]
+    await plugin.gate_blocked(thread_event)
+    assert not thread_event.is_stopped()
+    thread_req, _ = await astr_main_agent.collect_initial_request(
+        thread_event, plugin.context, astr_main_agent.MainAgentBuildConfig(tool_call_timeout=10)
+    )
+    thread_req.func_tool = ToolSet(tools=[_tool("whale_skip_reply")])
+    await call_event_hook(thread_event, EventType.OnLLMRequestEvent, thread_req)
+    thread_context_clean = thread_text not in json.dumps(
+        thread_req.contexts or [], ensure_ascii=False
+    )
+    thread_prompt_none = thread_req.prompt is None
+    thread_run = types.SimpleNamespace(messages=[
+        Message(role="system", content="人格"),
+        Message(role="user", content="旧问题"),
+        Message(role="assistant", content="旧回答"),
+        Message.model_validate(await thread_req.assemble_context()),
+    ])
+    await plugin.remember_turn_start(thread_event, thread_run)
+    thread_message_unsaved = bool(thread_run.messages[-1]._no_save)
+
+    class EchoSummaryProvider:
+        provider_config = {"modalities": None}
+
+        async def text_chat(self, contexts=None, request_max_retries=1):
+            blob = json.dumps(
+                [getattr(item, "content", item) for item in (contexts or [])],
+                ensure_ascii=False,
+                default=str,
+            )
+            if "私密回传" in blob:
+                return types.SimpleNamespace(
+                    completion_text="摘要：B说这是B的私密回传，其它省略"
+                )
+            return types.SimpleNamespace(completion_text="摘要：普通旧对话")
+
+    compressor = LLMSummaryCompressor(
+        provider=EchoSummaryProvider(),
+        keep_recent_ratio=0.15,
+        token_counter=EstimateTokenCounter(),
+    )
+    thread_run.messages = await compressor(thread_run.messages)
+    await plugin.rewrite_skip_turn(
+        thread_event, thread_run,
+        LLMResponse(role="assistant", completion_text="线程回合"),
+    )
+    thread_kept = []
+    skipped_initial_system = False
+    for message in thread_run.messages:
+        if message.role == "system" and not skipped_initial_system:
+            skipped_initial_system = True
+            continue
+        if message.role in ["assistant", "user"] and message._no_save:
+            continue
+        thread_kept.append(message)
+    saved_thread = dump_messages_with_checkpoints(thread_kept)
+
+    # 线程回传工具走一次真实 FunctionToolExecutor：执行器按
+    # handler(event, **tool_args) 调用，thread_id 是可选参数。
+    executor_called = {}
+
+    async def executor_callback(event, reply_to_handoff="", intent="", thread_id=""):
+        executor_called.update(
+            {
+                "sender": event.get_sender_id(),
+                "reply": reply_to_handoff,
+                "intent": intent,
+                "thread": thread_id,
+            }
+        )
+        return "已回传"
+
+    executor_tool = plugin_handoffs.thread_reply_tool(executor_callback)
+    agent_context = ContextWrapper(
+        context=AstrAgentContext(
+            context=StarContext.__new__(StarContext), event=thread_event
+        )
+    )
+    async with aclosing(
+        FunctionToolExecutor.execute(
+            executor_tool,
+            agent_context,
+            thread_id="thread-compress",
+            intent="真实执行器回传",
+        )
+    ) as results:
+        async for _ in results:
+            pass
     print(
         "WAKE_PIPELINE_JSON "
         + json.dumps(
@@ -232,6 +346,11 @@ async def main():
                 "thread_saved": "来自另一个私聊的内容" in json.dumps(
                     thread_saved, ensure_ascii=False
                 ),
+                "thread_context_clean": thread_context_clean,
+                "thread_prompt_none": thread_prompt_none,
+                "thread_message_unsaved": thread_message_unsaved,
+                "thread_compressed": saved_thread,
+                "executor_called": executor_called,
             },
             ensure_ascii=False,
         )
@@ -301,6 +420,21 @@ def test_synthetic_wake_round_reaches_on_llm_request():
     # 线程历史进当轮上下文，但 _no_save 让它不落会话历史
     assert payload["thread_assembled"] is True
     assert payload["thread_saved"] is False
+    # 线程唤醒提醒不塞 req.contexts；本轮用户消息整条 _no_save；LLM 压缩
+    # 后 B 的回传既不能被摘要带进历史，也不能留下空的 user 消息。
+    assert payload["thread_context_clean"] is True
+    assert payload["thread_prompt_none"] is True
+    assert payload["thread_message_unsaved"] is True
+    saved_thread = json.dumps(payload["thread_compressed"], ensure_ascii=False)
+    assert "Our previous history conversation summary" in saved_thread
+    assert "私密回传" not in saved_thread
+    assert '"content": []' not in saved_thread
+    assert payload["executor_called"] == {
+        "sender": "123",
+        "reply": "",
+        "intent": "真实执行器回传",
+        "thread": "thread-compress",
+    }
     # 前提锁在镜像源码上：内置工具在 build_main_agent 里加，钩子在 build 之后
     assert payload["strip_order"] == {
         "build_adds_send_tool": True,

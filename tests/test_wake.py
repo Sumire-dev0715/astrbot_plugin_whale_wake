@@ -937,3 +937,18 @@ def test_skip_discards_draft_and_releases_its_reservation(tmp_path):
 
     assert context.messages[-1].role == "user"
     assert plugin.wake_runtime.proactive_streak("Bot-A", umo) == 0
+
+
+def test_own_wake_ids_survive_a_reload(tmp_path):
+    """热重载后新实例仍认得旧实例投进队列、还没跑完的唤醒事件。"""
+    plugin = make_plugin(tmp_path)
+    event = FakeEvent(message_id="whale-wake:persisted")
+    plugin._mark_own_wake(event.message_obj.message_id)
+
+    reloaded = make_plugin(tmp_path)
+    assert reloaded._is_own_wake(event) is True
+    # 前缀对、编号不在登记表里的伪造事件仍然不算自己的。
+    assert reloaded._is_own_wake(FakeEvent(message_id="whale-wake:forged")) is False
+
+    plugin._forget_own_wake(event.message_obj.message_id)
+    assert make_plugin(tmp_path)._is_own_wake(event) is False

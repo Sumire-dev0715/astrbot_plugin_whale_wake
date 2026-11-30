@@ -112,6 +112,10 @@ WAKE_KIND_EXTRA = "_whale_wake_round_kind"
 WAKE_RESERVATION_EXTRA = "_whale_wake_reservation"
 # 递话线程的下一轮在事件上记线程 ID，注入钩子据此附上完整记录
 THREAD_WAKE_EXTRA = "_whale_wake_thread_id"
+# 同一事件的 on_llm_request 可能触发两次，线程提醒只准备一次
+THREAD_WAKE_PREPARED = "_whale_wake_thread_prepared"
+# 自己投过的唤醒编号也写进状态库，热重载后新实例仍能认出来
+OWN_WAKE_META = "own_wake_ids"
 # 只读线程工具：结果只服务当轮，回合结束后从历史里摘掉
 THREAD_READ_TOOL = "whale_read_thread"
 # whale_read_thread 一次最多返回最近这么多条（PLAN 3.14.1）
@@ -205,6 +209,7 @@ class WhaleWakePlugin(Star):
         self._wake_start_task: asyncio.Task | None = None
         self._own_wake_ids: set[str] = set()
         self._own_wake_order: deque[str] = deque(maxlen=OWN_WAKE_HISTORY)
+        self._load_own_wakes()
         self._wake_rounds: dict[str, WakeRound] = {}
         self._wake_round_order: deque[str] = deque(maxlen=WAKE_ROUND_HISTORY)
         self._warned_llm_off: set[str] = set()
@@ -212,6 +217,40 @@ class WhaleWakePlugin(Star):
         self._handoff_closed = False
         self._bot_logins: dict[str, tuple[str, object, float, str]] = {}
         self._purge_task: asyncio.Task | None = None
+
+    def _load_own_wakes(self) -> None:
+        """从状态库恢复自己投过的唤醒编号。
+
+        AstrBot 热重载会清掉 handler 注册表，但平台事件队列还在；旧实例
+        投进去、还没跑完的合成唤醒会被新实例收到。编号只在本进程内存里
+        认不出来，就会把线程提醒当成真实私聊。这个列表跟着状态库走，
+        新实例启动时先装回内存，门卫的判断不变。
+        """
+        try:
+            raw = self.store.get_meta(OWN_WAKE_META)
+            stored = json.loads(raw) if raw else []
+        except Exception:  # noqa: BLE001 - 旧库读不出来就按空列表处理
+            logger.warning(LOG_PREFIX + "读取唤醒编号失败")
+            return
+        if not isinstance(stored, list):
+            return
+        for message_id in stored[-OWN_WAKE_HISTORY:]:
+            if (
+                isinstance(message_id, str)
+                and message_id.startswith(WAKE_MESSAGE_PREFIX)
+                and message_id not in self._own_wake_ids
+            ):
+                self._own_wake_ids.add(message_id)
+                self._own_wake_order.append(message_id)
+
+    def _persist_own_wakes(self) -> None:
+        """把当前认识的唤醒编号写回状态库；写失败只影响热重载识别。"""
+        try:
+            self.store.set_meta(
+                OWN_WAKE_META, json.dumps(list(self._own_wake_order))
+            )
+        except Exception:  # noqa: BLE001 - 不能因为记不住编号挡住宿主
+            logger.warning(LOG_PREFIX + "保存唤醒编号失败")
 
     async def initialize(self):
         """插件被激活后异步清一次过期行动记录，不阻塞启动（PLAN 3.14.2）。"""
@@ -503,9 +542,17 @@ class WhaleWakePlugin(Star):
             self._own_wake_ids.discard(self._own_wake_order[0])
         self._own_wake_order.append(message_id)
         self._own_wake_ids.add(message_id)
+        self._persist_own_wakes()
 
     def _forget_own_wake(self, message_id: str) -> None:
+        if message_id not in self._own_wake_ids:
+            return
         self._own_wake_ids.discard(message_id)
+        self._own_wake_order = deque(
+            (item for item in self._own_wake_order if item != message_id),
+            maxlen=OWN_WAKE_HISTORY,
+        )
+        self._persist_own_wakes()
 
     def _register_wake_round(self, message_id: str, wake_round: WakeRound) -> None:
         if message_id in self._wake_rounds:
@@ -631,7 +678,7 @@ class WhaleWakePlugin(Star):
         if thread_id:
             history = self._thread_history_block(
                 event.get_platform_id(), thread_id,
-                initiator_umo=event.unified_msg_origin,
+                reader_umo=event.unified_msg_origin,
             )
             if history:
                 self._attach_temp_part(req, history, prompts.THREAD_MARKER)
@@ -825,16 +872,14 @@ class WhaleWakePlugin(Star):
             return
         if wake_round.kind == ROUND_THREAD and wake_round.text:
             # 线程提醒只给模型看，不能作为 user 消息落进来源会话历史
-            # （PLAN 3.14.1「不存历史」）。
+            # （PLAN 3.14.1「不存历史」）。放进本轮用户消息的临时附加内容，
+            # 不要塞进 req.contexts：那会变成独立的一轮，LLM 压缩时会把它
+            # 摘要成普通 user 消息，摘要本身没有 _no_save，就落库了。
+            if event.get_extra(THREAD_WAKE_PREPARED):
+                return
+            event.set_extra(THREAD_WAKE_PREPARED, True)
             req.prompt = None
-            req.contexts = [
-                *(req.contexts or []),
-                {
-                    "role": "user",
-                    "content": [{"type": "text", "text": wake_round.text}],
-                    "_no_save": True,
-                },
-            ]
+            self._attach_temp_part(req, wake_round.text, prompts.THREAD_WAKE_MARKER)
 
     @filter.on_agent_begin()
     async def remember_turn_start(self, event: AstrMessageEvent, run_context):
@@ -846,6 +891,11 @@ class WhaleWakePlugin(Star):
             # 到点的自我唤醒发出回复后要记连发；递话线程的下一轮整轮静默，
             # 只占住主动消息名额，结束或失败时释放（PLAN 3.14.1）。
             event.set_extra(WAKE_KIND_EXTRA, wake_round.kind)
+            if wake_round.kind == ROUND_THREAD:
+                # 线程回合没有真实用户消息；本轮用户消息只装着临时提醒和
+                # 近况块，整条都不该落库。消息级 _no_save 是 AstrBot
+                # _save_to_history 认识的标记，语义与额外的 _no_save part 一致。
+                self._mark_thread_turn_unsaved(run_context)
             if wake_round.kind in (ROUND_SCHEDULED, ROUND_THREAD):
                 event.set_extra(WAKE_RESERVATION_EXTRA, wake_round)
                 if wake_round.kind == ROUND_SCHEDULED:
@@ -859,6 +909,22 @@ class WhaleWakePlugin(Star):
                 await self.wake_runtime.round_started(wake_round)
         event.set_extra(skip_runtime.SUPPRESSED, False)
         event.set_extra(skip_runtime.SKIP_BEGIN, skip_runtime.mark_begin(run_context))
+
+    @staticmethod
+    def _mark_thread_turn_unsaved(run_context) -> None:
+        """线程回合的本轮用户消息整条不存历史。
+
+        这条消息由临时附加内容组装，dump 时 part 会被剥掉；如果只靠
+        ``skip.apply`` 删掉它后面的消息，这条空 user 消息仍会写进历史。
+        直接在消息上打 AstrBot 的 ``_no_save`` 标记，``_save_to_history``
+        会跳过整条（message.py 的 ``bind_checkpoint_messages`` 读的也是它）。
+        """
+        messages = getattr(run_context, "messages", None)
+        if not isinstance(messages, list) or not messages:
+            return
+        message = messages[-1]
+        if getattr(message, "role", None) == "user":
+            message._no_save = True
 
     @filter.on_agent_done()
     async def rewrite_skip_turn(
@@ -1137,6 +1203,13 @@ class WhaleWakePlugin(Star):
         )
         if mode == "later":
             return "已交接排队，目标下次真实消息进入模型时才会看到资料。"
+        if wait_for_reply:
+            # 下一轮是合成唤醒，可能因为睡着/拉黑/连发上限/投递失败被跳过；
+            # 回执带线程 ID，之后还能用 whale_read_thread 把内容找回来。
+            return (
+                "已交接，目标私聊将独立评估是否现在开口。"
+                f"递话线程 ID：{thread_id}，当前第 {turn} 轮。"
+            )
         return "已交接，目标私聊将独立评估是否现在开口。"
 
     def _thread_round(
@@ -1348,10 +1421,15 @@ class WhaleWakePlugin(Star):
         if not handoff.wait_for_reply or self._handoff_closed:
             return
         # 评估没跑完时不能替 B 说「没有回应」；但 B 在失败前写下的回传
-        # 仍要交给 A，不能因为评估收尾失败就丢掉。
-        reply, _turn = self._thread_reply(handoff)
+        # 仍要交给 A，不能因为评估收尾失败就丢掉。读取失败时既不知道有没有
+        # 回传，也不能对 A 说「没有回应」，这一轮先不收尾。
+        reply_info = self._thread_reply(handoff)
+        if reply_info is None:
+            logger.warning(LOG_PREFIX + "读取递话线程失败，跳过线程收尾")
+            return
+        reply, turn = reply_info
         if reviewed or reply:
-            await self._finish_thread_round(handoff)
+            await self._finish_thread_round(handoff, reply, turn)
 
     async def _run_handoff_review(
         self, handoff: handoffs.Handoff, *, reply_id: str = "", callback=None,
@@ -1406,11 +1484,11 @@ class WhaleWakePlugin(Star):
         if not handoff.thread_id:
             return ""
         return self._thread_history_block(
-            handoff.platform_id, handoff.thread_id, initiator_umo=handoff.source_umo
+            handoff.platform_id, handoff.thread_id, reader_umo=handoff.target_umo
         )
 
     def _thread_history_block(
-        self, platform_id: str, thread_id: str, *, initiator_umo: str = ""
+        self, platform_id: str, thread_id: str, *, reader_umo: str = ""
     ) -> str:
         """按线程 ID 读回完整记录块；读不出来就不注入。"""
         try:
@@ -1420,19 +1498,23 @@ class WhaleWakePlugin(Star):
         except Exception:  # noqa: BLE001 - 线程读不出来不影响这一轮
             logger.warning(LOG_PREFIX + "读取递话线程失败")
             return ""
-        return prompts.thread_history_block(messages, initiator_umo=initiator_umo)
+        return prompts.thread_history_block(messages, reader_umo=reader_umo)
 
-    def _thread_reply(self, handoff: handoffs.Handoff) -> tuple[str, int]:
-        """本轮 B 写进线程的最后一条回传与它的轮次；没有回传时内容为空串。"""
+    def _thread_reply(self, handoff: handoffs.Handoff) -> tuple[str, int] | None:
+        """本轮 B 写进线程的最后一条回传与它的轮次。
+
+        没有回传时内容为空串；状态库读不出来时返回 ``None``，调用方不能
+        把它当成「对方没有回应」。
+        """
         if not handoff.thread_id:
             return "", handoff.turn + 1
         try:
             messages = self.store.read_thread_messages(
                 handoff.thread_id, platform_id=handoff.platform_id
             )
-        except Exception:  # noqa: BLE001 - 读不出来按没有回应处理
+        except Exception:  # noqa: BLE001 - 读不出来时由调用方决定跳过收尾
             logger.warning(LOG_PREFIX + "读取递话线程失败")
-            return "", handoff.turn + 1
+            return None
         replies = [
             message for message in messages
             if message.turn > handoff.turn and message.source_umo == handoff.target_umo
@@ -1441,17 +1523,19 @@ class WhaleWakePlugin(Star):
             return "", handoff.turn + 1
         return replies[-1].content, replies[-1].turn
 
-    async def _finish_thread_round(self, handoff: handoffs.Handoff) -> None:
+    async def _finish_thread_round(
+        self, handoff: handoffs.Handoff, reply: str, turn: int
+    ) -> None:
         """评估结束后收尾一条递话线程：隔一会儿把结果合成唤醒投给 A。
 
-        B 的回传在调用回传工具时已经写进 thread_messages，这里只读；等待
-        放在目标会话锁之外，一条线程不会把别处的私聊堵住；取消时直接抛。
+        B 的回传在调用回传工具时已经写进 thread_messages，这里只接收调用方
+        读到的结果；等待放在目标会话锁之外，一条线程不会把别处的私聊堵住；
+        取消时直接抛。
         """
         # 目标会话这一轮已经评完，别让后面的等待继续占着 B 的主动消息名额。
         self.wake_runtime.release_proactive(
             handoff.platform_id, handoff.target_umo, token=handoff
         )
-        reply, turn = self._thread_reply(handoff)
         try:
             await asyncio.sleep(read_thread_reply_delay_seconds(self.config))
         except asyncio.CancelledError:

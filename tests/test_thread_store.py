@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
+
+import pytest
 
 from support import make_plugin, run, store, wake
 
@@ -220,6 +223,35 @@ def test_purge_old_actions_deletes_in_batches(tmp_path, monkeypatch):
 
     assert run(state.purge_old_actions(365)) == 5
     assert state.query_actions() == []
+
+
+def test_purge_old_actions_can_be_cancelled_between_batches(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "PURGE_BATCH_SIZE", 1)
+    state = _state(tmp_path)
+    calls: list[float] = []
+
+    async def fake_to_thread(func, *args):
+        calls.append(args[0])
+        if len(calls) == 1:
+            return 1
+        # 第二批卡住；卸载时取消协程应该停在这里，不再发起第三批。
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(store.asyncio, "to_thread", fake_to_thread)
+
+    async def scenario():
+        task = asyncio.create_task(state.purge_old_actions(365))
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if len(calls) >= 2:
+                break
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    run(scenario())
+
+    assert len(calls) == 2
 
 
 def test_config_readers_use_defaults_and_clamp_out_of_range():

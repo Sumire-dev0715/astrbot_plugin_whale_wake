@@ -111,11 +111,14 @@ def test_wait_for_reply_creates_a_thread_and_continues_it(tmp_path, monkeypatch,
 
     monkeypatch.setattr(handoffs, "review", review)
 
-    assert "已交接" in run(_handoff_and_drain(
+    receipt = run(_handoff_and_drain(
         plugin, _event(), "200", "第一句", wait_for_reply=True,
     ))
+    assert "已交接" in receipt
     first = seen[0]
     assert first.wait_for_reply is True and first.thread_id and first.turn == 1
+    # 回执带线程 ID：后续唤醒被跳过时还能用 whale_read_thread 找回来。
+    assert first.thread_id in receipt and "第 1 轮" in receipt
     [message] = plugin.store.read_thread_messages(first.thread_id)
     assert (
         message.source_umo, message.target_umo, message.turn, message.content
@@ -150,6 +153,52 @@ def test_thread_rejects_later_reply_to_source_and_stray_thread_id(tmp_path, monk
         event, "200", "来意", thread_id="stray",
     ))
     assert plugin.store.count_thread_messages() == 0
+
+
+def test_thread_rejects_outsiders_and_switching_the_target(tmp_path, monkeypatch, sleeps):
+    plugin, manager, _ = _plugin(tmp_path)
+    for peer in ("123", "200", "300"):
+        _chat(manager, peer)
+    plugin.store.write_thread_message(
+        "thread-ab", PLATFORM, _umo("123"), _umo("200"), 1, "A 的来意",
+    )
+    seen: list[handoffs.Handoff] = []
+
+    async def review(context, handoff, self_id, **kwargs):
+        seen.append(handoff)
+        return None, ""
+
+    monkeypatch.setattr(handoffs, "review", review)
+
+    # 非参与者 C 不能借着已知的线程 ID 续传。
+    assert run(plugin.whale_handoff_to_chat(
+        _event("300"), "200", "我也要接", wait_for_reply=True, thread_id="thread-ab",
+    )) == "没有这个递话线程。"
+    # 参与者 A 不能把同一条线程换成 A↔C。
+    assert run(plugin.whale_handoff_to_chat(
+        _event(), "300", "换个人", wait_for_reply=True, thread_id="thread-ab",
+    )) == "没有这个递话线程。"
+    # 真正的另一位参与者 B 可以继续，轮次接着当前记录往后排。
+    receipt = run(_handoff_and_drain(
+        plugin, _event("200"), "123", "B 的续接", wait_for_reply=True, thread_id="thread-ab",
+    ))
+    assert "已交接" in receipt and seen[0].turn == 2
+    assert [item.turn for item in plugin.store.read_thread_messages("thread-ab")] == [1, 2]
+
+
+def test_answer_thread_rejects_a_non_participant(tmp_path):
+    plugin, manager, _ = _plugin(tmp_path)
+    _chat(manager, "200")
+    plugin.store.write_thread_message(
+        "thread-ab", PLATFORM, _umo("123"), _umo("200"), 1, "A 的来意",
+    )
+
+    assert run(plugin._answer_thread(
+        FakeEvent(platform_id=PLATFORM, sender_id="300"), "thread-ab", "路人",
+    )) == "没有可用的递话线程。"
+    assert [item.source_umo for item in plugin.store.read_thread_messages("thread-ab")] == [
+        _umo("123")
+    ]
 
 
 def test_max_handoff_turns_and_global_cap_are_enforced(tmp_path, monkeypatch, sleeps):
@@ -278,15 +327,43 @@ def test_thread_wake_enters_the_pipeline_without_being_saved(tmp_path, monkeypat
     run(plugin.gate_blocked(synthetic))
     assert synthetic.is_stopped() is False
     # 线程唤醒没有未读快照，也要能通过 on_llm_request 的准入检查；
-    # 提醒放进不存历史的上下文档，而不是本轮 prompt。
+    # 提醒放进本轮用户消息的 _no_save 附加内容，不单独占一个上下文档
+    # （独立 user 文档会被 LLM 压缩摘要成普通消息落进历史）。
     request = FakeRequest("测试人格")
     request.prompt = synthetic.message_str
     run(plugin.prepare_wake_round(synthetic, request))
     assert synthetic.is_stopped() is False
     assert request.prompt is None
-    [reminder] = request.contexts
+    assert request.contexts == []
+    [reminder] = request.extra_user_content_parts
     assert reminder["_no_save"] is True
-    assert reminder["content"][0]["text"] == synthetic.message_str
+    assert reminder["text"] == synthetic.message_str
+
+    # 同一事件第二次 on_llm_request 不能再追加一份提醒。
+    run(plugin.prepare_wake_round(synthetic, request))
+    assert request.extra_user_content_parts == [reminder]
+
+
+def test_thread_turn_marks_its_user_message_as_unsaved(tmp_path, monkeypatch, sleeps):
+    plugin, manager, _ = _plugin(tmp_path)
+    _chat(manager, "200")
+    handoff = _handoff(wait_for_reply=True, thread_id="thread-unsaved", turn=1)
+
+    async def review(context, handoff, self_id, **kwargs):
+        return None, "aiocqhttp"
+
+    monkeypatch.setattr(handoffs, "review", review)
+    run(plugin._review_handoff(handoff, ""))
+
+    synthetic = wake_event(star_tools.committed_events[0])
+    run(plugin.gate_blocked(synthetic))
+    request = FakeRequest("测试人格")
+    run(plugin.prepare_wake_round(synthetic, request))
+    # 真实流程里 reset 会把 prompt=None + 临时附加内容组装成一条 user 消息。
+    run_context, _ = new_run_context(with_tool_scaffold=False)
+    run(plugin.remember_turn_start(synthetic, run_context))
+    assert run_context.messages[-1].role == "user"
+    assert run_context.messages[-1]._no_save is True
 
 
 def test_thread_wake_injects_the_thread_history(tmp_path, monkeypatch, sleeps):
@@ -318,8 +395,8 @@ def test_thread_wake_injects_the_thread_history(tmp_path, monkeypatch, sleeps):
         if part["_no_save"] and part["text"].startswith(prompts.THREAD_MARKER)
     ]
     [block] = blocks
-    assert "发起方 → 对方：A 的来意" in block
-    assert "对方 → 发起方：B 的回话" in block
+    assert "我 → 对方：A 的来意" in block
+    assert "对方 → 我：B 的回话" in block
 
 
 def test_read_thread_returns_recent_twenty_with_directions(tmp_path):
@@ -398,8 +475,8 @@ def test_thread_history_keeps_the_source_direction_after_expiry(tmp_path):
         for part in request.extra_user_content_parts
         if part["_no_save"] and part["text"].startswith(prompts.THREAD_MARKER)
     )
-    assert "对方 → 发起方：B 的第二句" in block
-    assert "发起方 → 对方：B" not in block
+    assert "对方 → 我：B 的第二句" in block
+    assert "我 → 对方：B" not in block
 
 
 def test_thread_reply_is_folded_to_one_line(tmp_path):
@@ -487,6 +564,26 @@ def test_reply_written_before_a_failed_review_still_wakes_the_source(tmp_path, m
     [record] = star_tools.committed_events
     assert "我看到了" in record.abm.message_str
     assert "对方没有回应" not in record.abm.message_str
+
+
+def test_thread_read_failure_does_not_claim_the_target_ignored_it(tmp_path, monkeypatch, sleeps):
+    plugin, manager, _ = _plugin(tmp_path)
+    _chat(manager, "200")
+    handoff = _handoff(wait_for_reply=True, thread_id="thread-db", turn=1)
+
+    async def review(context, handoff, self_id, **kwargs):
+        return None, "aiocqhttp"
+
+    def broken_read(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(handoffs, "review", review)
+    monkeypatch.setattr(plugin.store, "read_thread_messages", broken_read)
+    run(plugin._review_handoff(handoff, ""))
+
+    # 读不出线程时既不知道 B 回没回，也不能合成「对方没有回应」。
+    assert sleeps == []
+    assert star_tools.committed_events == []
 
 
 def test_existing_thread_continues_at_the_global_message_cap(tmp_path, monkeypatch, sleeps):
@@ -639,8 +736,8 @@ def test_wait_review_receives_the_thread_history(tmp_path, monkeypatch, sleeps):
 
     block = captured["thread_history"]
     assert block.startswith(prompts.THREAD_MARKER)
-    assert "发起方 → 对方：A 的第一句" in block
-    assert "对方 → 发起方：B 的第一句" in block
+    assert "对方 → 我：A 的第一句" in block
+    assert "我 → 对方：B 的第一句" in block
     # 最后一条 B 的消息在 handoff.turn 之前，不算本轮回传。
     [record] = star_tools.committed_events
     assert "对方没有回应" in record.abm.message_str
@@ -780,22 +877,22 @@ def test_thread_history_block_drops_the_oldest_rows_over_the_limit():
     assert oldest not in block
     assert middle in block and newest in block
     # 方向按第一条消息的来源判定，保留下来的仍按时间顺序排列。
-    assert block.count("发起方 → 对方：") == 1
-    assert block.count("对方 → 发起方：") == 1
+    assert block.count("我 → 对方：") == 1
+    assert block.count("对方 → 我：") == 1
     assert block.index(middle) < block.index(newest)
     assert block.startswith(prompts.THREAD_MARKER)
 
 
-def test_thread_history_uses_the_explicit_initiator():
+def test_thread_history_uses_the_explicit_reader():
     block = prompts.thread_history_block(
         [
             _thread_message(1, "200", "B 的回传"),
             _thread_message(2, "123", "A 的续传"),
         ],
-        initiator_umo=_umo("123"),
+        reader_umo=_umo("123"),
     )
-    assert "对方 → 发起方：B 的回传" in block
-    assert "发起方 → 对方：A 的续传" in block
+    assert "对方 → 我：B 的回传" in block
+    assert "我 → 对方：A 的续传" in block
 
 
 def test_thread_history_block_is_empty_without_messages():

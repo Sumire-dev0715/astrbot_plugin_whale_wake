@@ -222,6 +222,11 @@ def test_actions_filter_by_time_and_action(tmp_path):
     assert records[0]["peerId"] == "1"
     assert records[0]["actorName"] == ""
     assert result["data"]["labels"]["skip"] == "不回"
+    # 页面用这个值显示「仅显示近 N 天」；默认 365 天。
+    assert result["data"]["keepDays"] == 365
+
+    plugin.config["action_keep_days"] = 0
+    assert call(dashboard, "actions")["data"]["keepDays"] == 0
 
 
 def test_dashboard_exposes_and_filters_both_call_only_actions(tmp_path):
