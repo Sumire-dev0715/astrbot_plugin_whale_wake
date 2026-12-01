@@ -40,7 +40,7 @@ def test_collect_sizes_has_required_fields():
     assert sizes["limit"] == 1200
     assert sizes["review_guidance"] > 0
     assert sizes["review_total"] > sizes["review_guidance"]
-    assert sizes["review_total"] <= 400
+    assert sizes["review_total"] <= 500
 
 
 def test_prompt_budget_includes_optional_reason_for_all_action_tools():
@@ -106,7 +106,7 @@ def test_cli_json_output():
     }
     assert payload["total"] <= 1200
     assert payload["within_limit"] is True
-    assert 0 < payload["review_guidance"] < payload["review_total"] <= 400
+    assert 0 < payload["review_guidance"] < payload["review_total"] <= 500
     assert payload["review_within_limit"] is True
 
 

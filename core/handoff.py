@@ -222,7 +222,11 @@ def prepare_review_request(
     通道二选一：``feedback`` 允许在决策 JSON 的 reply 里留反馈；``thread``
     线程回传。回传已改为决策 JSON 的一部分，不再安装回传工具。
     """
-    payload = {"handoff_intent": handoff.intent}
+    payload = {
+        "handoff_intent": handoff.intent,
+        "handoff_from": handoff.sender_id,
+        "handoff_from_name": handoff.peer_name or "",
+    }
     # Handoff 只允许 feedback/thread 两种策略，不需要 none 兜底。
     channel = REVIEW_CHANNEL_FEEDBACK
     if handoff.handoff_strategy == HANDOFF_STRATEGY_THREAD and handoff.thread_id:

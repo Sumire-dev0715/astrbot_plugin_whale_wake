@@ -896,7 +896,11 @@ def test_review_request_exposes_the_thread_channel_and_history():
 
     assert channel == "thread"
     assert request.func_tool is None
-    assert json.loads(request.prompt) == {"handoff_intent": "来意"}
+    assert json.loads(request.prompt) == {
+        "handoff_intent": "来意",
+        "handoff_from": handoff.sender_id,
+        "handoff_from_name": handoff.peer_name,
+    }
     [block] = request.extra_user_content_parts
     assert block["_no_save"] is True and block["text"].startswith("（本次递话的完整记录）")
 
@@ -904,9 +908,14 @@ def test_review_request_exposes_the_thread_channel_and_history():
 def test_review_request_uses_the_feedback_channel_for_the_feedback_strategy():
     request = FakeRequest("目标人格")
 
-    channel = handoffs.prepare_review_request(request, _handoff())
+    handoff = _handoff()
+    channel = handoffs.prepare_review_request(request, handoff)
 
     assert channel == "feedback"
     assert request.func_tool is None
-    assert json.loads(request.prompt) == {"handoff_intent": "来意"}
+    assert json.loads(request.prompt) == {
+        "handoff_intent": "来意",
+        "handoff_from": handoff.sender_id,
+        "handoff_from_name": handoff.peer_name,
+    }
     assert request.extra_user_content_parts == []

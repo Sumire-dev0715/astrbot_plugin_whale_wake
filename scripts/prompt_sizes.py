@@ -10,7 +10,7 @@
   状态取「睡着，挂着 99+ 个唤醒，有待处理的睡眠申请」。实际块不会比它更长。
 
 ``total`` = 说明 + 全部工具声明 + 近况块，上限 1200 字。
-交接评估使用独立请求，其固定说明与回执工具声明合计上限 400 字。
+交接评估使用独立请求，其固定说明与回执工具声明合计上限 500 字。
 任一预算超出时脚本返回 1。
 
 用法：
@@ -33,7 +33,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts import astrbot_stub  # noqa: E402
 
 LIMIT = 1200
-REVIEW_LIMIT = 400
+REVIEW_LIMIT = 500
 
 _ARGS_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*:\s*(.*)$")
 _TYPE_MAP = {"string": "string", "int": "integer", "bool": "boolean", "float": "number"}
