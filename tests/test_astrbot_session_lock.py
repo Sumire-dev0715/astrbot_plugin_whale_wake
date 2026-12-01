@@ -1,6 +1,7 @@
 """在离线 AstrBot 4.29.4 镜像中跑真实目标锁、请求钩子和 Agent 运行器。
 
 模型、消息发送和会话数据使用本地替身。容器无网络，插件挂载为只读。
+评估是普通回合：保留只读工具、整轮输出静默；连续未回复时给来源投静默提醒。
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ package = types.ModuleType("astrbot_plugin_whale_wake")
 package.__path__ = ["/plugin"]
 sys.modules["astrbot_plugin_whale_wake"] = package
 
-from astrbot_plugin_whale_wake.core import handoff, prompts
+from astrbot_plugin_whale_wake.core import handoff, prompts, store
 from astrbot_plugin_whale_wake.core.session_lock import hold_lock
 from astrbot_plugin_whale_wake.main import WhaleWakePlugin
 
@@ -56,7 +57,7 @@ mark_memory_ready = True
 
 @filter.on_llm_request()
 async def synthetic_memory(event, request):
-    seen_hooks.append([event.unified_msg_origin, request.prompt, request.func_tool is None])
+    seen_hooks.append([event.unified_msg_origin, request.prompt])
     request.extra_user_content_parts.append({"type": "text", "text": MEMORY})
     # Even a tool enabled by a real request hook must be stripped before reset.
     request.func_tool = llm_tools.get_full_tool_set()
@@ -92,18 +93,21 @@ class OfflineProvider:
         self.provider_config = {"id": "offline", "max_context_tokens": 32000}
         self.calls = []
         self.decision = "send"
-        self.reply = ""
 
     async def text_chat(self, *, contexts, func_tool, session_id, **kwargs):
+        tools = [] if func_tool is None else [tool.name for tool in func_tool.tools]
         self.calls.append({
             "session_id": session_id,
-            "without_tools": func_tool is None or not func_tool.tools,
+            "has_toolset": func_tool is not None,
+            "tools": tools,
+            "denied_tools": [
+                name for name in tools if name in handoff.REVIEW_DENIED_TOOLS
+            ],
             "contexts": [part.model_dump() for part in contexts],
         })
         raw = json.dumps({
             "decision": self.decision,
             "message": REPLY if self.decision == "send" else "",
-            "reply": self.reply,
             "reason": "目标模型的决定原因",
         }, ensure_ascii=False)
         return LLMResponse(role="assistant", completion_text=raw, result_chain=MessageChain(chain=[Plain(text=raw)]))
@@ -241,58 +245,20 @@ async def probe_lock_timeout():
         await task
 
 
-async def deferred_probe(plugin, context):
-    # 前面的主动消息还没等到目标回复，先清零连发计数，避免触发上限。
-    plugin.store.reset_send_streak("aiocqhttp", TARGET)
-    context.provider.decision = "skip"
-    context.provider.reply = "给来源的反馈"
-    receipt = await plugin.whale_handoff_to_chat(FakeEvent(), "200", INTENT)
-    await asyncio.wait_for(asyncio.gather(*tuple(plugin._handoff_tasks)), 5)
-    await asyncio.sleep(0)  # 让完成回调把 task 从集合里摘掉
-    context.provider.reply = ""
-    assert "已交接" in receipt, receipt
-    assert not plugin._handoff_tasks, [
-        (t.done(), t.cancelled()) for t in plugin._handoff_tasks
-    ]
-    # 反馈已由评估回合的决策 JSON 写进来源收件箱。
-    token, notes = plugin.store.claim_handoffs("aiocqhttp", SOURCE)
-    assert [(n.note, n.is_feedback) for n in notes] == [
-        ("给来源的反馈", True),
-    ]
-    plugin.store.settle_handoffs(token, processed=False)
-    source = await StarTools.create_message(
-        type="FriendMessage", self_id="10000", session_id="123",
-        sender=MessageMember(user_id="123"),
-        message=[Plain(text="下一条")], message_str="下一条",
-    )
-    event = context.adapter.create_event(source)
-    request = ProviderRequest(prompt="下一条")
-    assert plugin.store.claim_handoffs("aiocqhttp", TARGET) == ("", [])
-    await plugin.inject_deferred_handoffs(event, request)
-    assert not request.extra_user_content_parts
-    await plugin.gate_blocked(event)
-    await plugin.inject_deferred_handoffs(event, request)
-    [part] = request.extra_user_content_parts
-    assert part["_no_save"]
-    assert "handoff_feedback" in part["text"] and "给来源的反馈" in part["text"]
-    await plugin.settle_deferred_handoffs(
-        event, None, LLMResponse(role="assistant", completion_text="处理完成")
-    )
-    return part["text"]
-
-
 async def thread_probe(plugin, context):
-    context.provider.decision = "skip"
-    context.provider.reply = "线程回传内容"
-    receipt = await plugin.whale_handoff_to_chat(
-        FakeEvent(), "200", INTENT, wait_for_reply=True,
+    # 线程记录只用于目标评估时读回历史；评估结果不再回写线程。
+    thread_id = "thread-probe"
+    plugin.store.write_thread_message(
+        thread_id, "aiocqhttp", SOURCE, TARGET, 1, INTENT,
     )
-    assert "递话线程 ID" in receipt, receipt
-    thread_id = receipt.split("递话线程 ID：", 1)[1].split("，", 1)[0]
-    await asyncio.wait_for(asyncio.gather(*tuple(plugin._handoff_tasks)), 5)
-    await asyncio.sleep(0)  # 让完成回调把 task 从集合里摘掉
-    context.provider.reply = ""
-    assert not plugin._handoff_tasks
+    probe = handoff.Handoff(
+        "aiocqhttp", SOURCE, TARGET, "200", "小林", INTENT,
+        handoff_strategy=handoff.HANDOFF_STRATEGY_THREAD,
+        thread_id=thread_id,
+        turn=1,
+    )
+    context.provider.decision = "skip"
+    await asyncio.wait_for(plugin._review_handoff(probe), 5)
     messages = plugin.store.read_thread_messages(thread_id, platform_id="aiocqhttp")
     return thread_id, [[m.turn, m.source_umo, m.content] for m in messages]
 
@@ -315,49 +281,36 @@ async def main():
     SessionServiceManager.is_llm_enabled_for_session = staticmethod(llm_enabled)
     SessionPluginManager.is_plugin_enabled_for_session = staticmethod(plugin_enabled)
 
-    async def submit(*, wait_for_reply=False):
-        receipt = await plugin.whale_handoff_to_chat(
-            FakeEvent(), "200", INTENT, wait_for_reply=wait_for_reply,
-        )
+    async def submit():
+        receipt = await plugin.whale_handoff_to_chat(FakeEvent(), "200", INTENT)
         await asyncio.wait_for(asyncio.gather(*tuple(plugin._handoff_tasks)), 5)
+        await asyncio.sleep(0)  # 让完成回调把 task 从集合里摘掉
+        assert not plugin._handoff_tasks, [
+            (t.done(), t.cancelled()) for t in plugin._handoff_tasks
+        ]
         return receipt
 
+    # 第 1 轮：目标开口，给目标用户发一条消息。
     reply = await submit()
+    assert "已交接" in reply, reply
+    # 第 2、3 轮：目标不开口；第 3 轮因记忆未就绪没有真正评估，也不该计数。
     context.provider.decision = "skip"
     assert "已交接" in await submit()
     mark_memory_ready = False
     assert "已交接" in await submit()
     mark_memory_ready = True
-    context.provider.reply = "给来源的反馈"
-    for decision in ("skip", "send"):
-        context.provider.decision = decision
-        assert "已交接" in await submit()
-        source = await StarTools.create_message(
-            type="FriendMessage", self_id="10000", session_id="123",
-            sender=MessageMember(user_id="123"),
-            message=[Plain(text="下一条")], message_str="下一条",
-        )
-        event = context.adapter.create_event(source)
-        request = ProviderRequest(prompt="下一条")
-        assert plugin.store.claim_handoffs("aiocqhttp", TARGET) == ("", [])
-        await plugin.inject_deferred_handoffs(event, request)
-        assert not request.extra_user_content_parts
-        await plugin.gate_blocked(event)
-        await plugin.inject_deferred_handoffs(event, request)
-        [part] = request.extra_user_content_parts
-        assert part["_no_save"] and "给来源的反馈" in part["text"]
-        assert "handoff_feedback" in part["text"]
-        await plugin.settle_deferred_handoffs(event, None, LLMResponse(role="assistant", completion_text="处理完成"))
-    context.provider.reply = ""
-    assert len(context.sent) == 2
+    # 第 4 轮：连续第二次不开口，达到默认阈值，给来源投静默提醒。
+    assert "已交接" in await submit()
+
+    assert len(context.sent) == 1
     streak = plugin.wake_runtime.proactive_streak("aiocqhttp", TARGET)
-    feedback = await deferred_probe(plugin, context)
+    no_reply = plugin.store.get_no_reply_streak("aiocqhttp", SOURCE, TARGET)
     thread_id, thread = await thread_probe(plugin, context)
     history = context.conversation_manager.history
+    guidance = prompts.review_guidance()
+    assert "reply" not in guidance
     for call in context.provider.calls:
         rendered = json.dumps(call["contexts"], ensure_ascii=False)
-        channel = "thread" if prompts.THREAD_MARKER in rendered else "feedback"
-        guidance = prompts.review_guidance(channel=channel)
         assert any(
             guidance in message["content"]
             for message in call["contexts"] if message["role"] == "system"
@@ -374,10 +327,11 @@ async def main():
                 "hooks": seen_hooks,
                 "adapter_outputs": len(context.adapter.outputs),
                 "committed": [event.message_str for event in COMMITTED],
-                "feedback": feedback,
+                "expected_notice": store.DEFAULT_NO_REPLY_MESSAGE,
                 "thread_id": thread_id,
                 "thread": thread,
                 "streak": streak,
+                "no_reply": no_reply,
                 "routes": context.routes,
                 "timeout": await probe_lock_timeout(),
             },
@@ -441,37 +395,35 @@ def test_whale_handoff_to_chat_with_real_session_lock():
 
     assert "已交接" in payload["reply"], payload
     target = "aiocqhttp:FriendMessage:200"
-    assert payload["sent"] == [[target, "你好。再见！"]] * 2, completed.stdout + completed.stderr
-    assert payload["history"] == [{"role": "user", "content": "目标私聊的既有历史"}] + [
+    source = "aiocqhttp:FriendMessage:123"
+    # 只有第一轮目标开口；后续 skip 轮不会再给目标用户发消息。
+    assert payload["sent"] == [[target, "你好。再见！"]], completed.stdout + completed.stderr
+    assert payload["history"] == [
+        {"role": "user", "content": "目标私聊的既有历史"},
         {"role": "assistant", "content": [{"type": "text", "text": "（主动发的）你好。再见！"}]},
-    ] * 2
+    ]
     assert payload["source_history"] == [{"role": "user", "content": "来源私聊的保密历史"}]
-    assert payload["hooks"] == [[target, "有一件可分享的事", True]] * 7
+    # 第 3 轮记忆未就绪时也经过请求钩子，但不会调用模型。
+    assert payload["hooks"] == [[target, "有一件可分享的事"]] * 5
     assert payload["adapter_outputs"] == 0
-    # 最后两次递话里，目标都在评估的 reply 里回了话 —— 按 PLAN 3.13.6 这算
-    # 「对端有回应」，会清零目标侧的未回复计数；所以只有最后一条 send 记数。
+    # 首轮目标开口记 1 条连发；连续未回复在阈值处通知来源后清零。
     assert payload["streak"] == 1
-    assert [call["without_tools"] for call in payload["provider_calls"]] == [True] * 6
+    assert payload["no_reply"] == 0
+    # 唯一一条合成唤醒是发给来源的「连续未回复」提醒。
+    assert payload["committed"] == [payload["expected_notice"]]
+    assert len(payload["provider_calls"]) == 4
     for call in payload["provider_calls"]:
         assert call["session_id"] == target
+        # 评估是普通回合：工具集保留，但发消息/改状态/写文件的工具被摘掉。
+        assert call["has_toolset"] is True
+        assert call["denied_tools"] == []
         rendered = json.dumps(call["contexts"], ensure_ascii=False)
         assert "目标私聊的既有历史" in rendered
         assert "目标私聊的人设" in rendered
         assert "目标私聊的合成召回" in rendered
         assert "handoff_intent" in rendered
         assert "来源私聊的保密历史" not in rendered
-    # 反馈模式：评估回合的决策 JSON 把回传写进来源收件箱，来源下条真实消息读取。
-    assert payload["feedback"].startswith("[鲸醒待交接资料]")
-    assert json.loads(payload["feedback"].split("\n", 1)[1]) == [
-        {"handoff_feedback": "给来源的反馈"},
-    ]
-    # 线程模式：第 1 轮是发起方来意，第 2 轮是目标在决策 JSON 里写的回传。
-    assert payload["thread"] == [
-        [1, "aiocqhttp:FriendMessage:123", "有一件可分享的事"],
-        [2, target, "线程回传内容"],
-    ]
-    [thread_wake] = payload["committed"]
-    assert "回传了：线程回传内容" in thread_wake
-    assert payload["thread_id"] in thread_wake and "第 2 轮" in thread_wake
+    # 线程只记发起方来意，评估结果不再回写线程。
+    assert payload["thread"] == [[1, source, "有一件可分享的事"]]
     assert len(payload["routes"]) == 4
     assert payload["timeout"] == "timeout"

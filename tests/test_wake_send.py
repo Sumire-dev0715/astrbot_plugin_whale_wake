@@ -678,24 +678,52 @@ def test_feedback_survives_restart_and_only_reaches_next_real_target_request(tmp
     assert context.sent_messages == []
 
 
-def test_now_skip_records_reason_and_feedback_reaches_the_source(tmp_path, monkeypatch):
+def test_now_skip_records_reason_without_notifying_the_source(tmp_path, monkeypatch):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
-    feedback = "只有来源可以参考的反馈"
 
     async def review(context, handoff, self_id):
-        return handoffs.Decision("", "已经聊过", feedback), "aiocqhttp"
+        return handoffs.Decision("", "已经聊过"), "aiocqhttp"
 
     monkeypatch.setattr(handoffs, "review", review)
     assert "已交接" in run(_handoff_and_drain(plugin, _event(), "200", "来意"))
     record = plugin.store.query_actions()[0]
     assert (record.action, record.reason) == ("handoff_skipped", "已经聊过")
-    # 反馈只进来源收件箱，目标自己的真实消息读不到。
+    # 评估不开口只记未回复计数；默认两轮阈值，第一轮不该打扰来源。
+    assert plugin.store.get_no_reply_streak(PLATFORM, _umo("123"), _umo("200")) == 1
     assert not _notes(run(_target_request(plugin, _event("200"))))
-    notes = _notes(run(_target_request(plugin, _event())))
-    assert notes and feedback in notes[0]["text"]
+    assert not _notes(run(_target_request(plugin, _event())))
     assert context.sent_messages == []
+    assert star_tools.committed_events == []
     assert plugin.wake_runtime.proactive_streak(PLATFORM, _umo("200")) == 0
+
+
+def test_repeated_skips_notify_the_source_after_the_threshold(tmp_path, monkeypatch):
+    """同一条线连续未回复：达到阈值时给来源投静默提醒，投递后计数清零。"""
+    plugin, manager, context = _plugin(tmp_path)
+    plugin.config["thread_reply_delay_seconds"] = 0
+    _chat(manager, "200")
+
+    async def review(context, handoff, self_id):
+        return handoffs.Decision("", "还不想接"), "aiocqhttp"
+
+    monkeypatch.setattr(handoffs, "review", review)
+
+    assert "已交接" in run(_handoff_and_drain(plugin, _event(), "200", "第一轮"))
+    assert star_tools.committed_events == []
+    assert plugin.store.get_no_reply_streak(PLATFORM, _umo("123"), _umo("200")) == 1
+
+    assert "已交接" in run(_handoff_and_drain(plugin, _event(), "200", "第二轮"))
+    [record] = star_tools.committed_events
+    assert record.platform == PLATFORM
+    assert record.abm.session_id == "123"
+    assert record.abm.message_str == store.DEFAULT_NO_REPLY_MESSAGE
+    assert plugin.store.get_no_reply_streak(PLATFORM, _umo("123"), _umo("200")) == 0
+
+    assert "已交接" in run(_handoff_and_drain(plugin, _event(), "200", "第三轮"))
+    assert len(star_tools.committed_events) == 1
+    assert plugin.store.get_no_reply_streak(PLATFORM, _umo("123"), _umo("200")) == 1
+    assert context.sent_messages == []
 
 
 @pytest.mark.parametrize("blocked_id", ["123", "200"])
@@ -715,10 +743,9 @@ def test_block_purges_pending_handoff_even_after_unblock(tmp_path, blocked_id):
          handoffs.Decision("你好", "问候")),
         ('{"decision":"skip","message":"","reason":"已聊过"}', {},
          handoffs.Decision("", "已聊过")),
-        ('{"decision":"skip","message":"","reason":"已聊过","reply":"可以记住"}', {},
-         handoffs.Decision("", "已聊过", "可以记住")),
-        ('{"decision":"send","message":"你好","reason":"问候","reply":"反馈"}', {},
-         handoffs.Decision("你好", "问候", "反馈")),
+        # 决策 JSON 只有 decision/message/reason；旧的 reply 字段整条拒绝。
+        ('{"decision":"skip","message":"","reason":"已聊过","reply":"可以记住"}', {}, None),
+        ('{"decision":"send","message":"你好","reason":"问候","reply":"反馈"}', {}, None),
         ('{"decision":"skip","message":"不能发","reason":"已聊过"}', {}, None),
         ('{"decision":"send","message":" ","reason":"问候"}', {}, None),
         ('{"decision":"send","message":["不能发"],"reason":"问候"}', {}, None),
@@ -732,11 +759,8 @@ def test_block_purges_pending_handoff_even_after_unblock(tmp_path, blocked_id):
         ('{"decision":"send","message":"你好","reason":"问候"}',
          {"result_chain": SimpleNamespace(chain=[object()])}, None),
         ('{"decision":"skip","message":"","reason":"已聊过","feedback":"可以记住"}', {}, None),
-        ('{"decision":"skip","message":"","reason":"已聊过","reply":"%s"}' % ("字" * 301), {},
-         handoffs.Decision("", "已聊过", "字" * 300)),
-        ('{"decision":"send","message":"你好","reason":"问候","reply":"%s"}' % ("字" * 301), {},
-         handoffs.Decision("你好", "问候", "字" * 300)),
         ('{"decision":"skip","message":"","reason":"已聊过","reply":["反馈"]}', {}, None),
+        ('{"decision":"send","message":"%s","reason":"问候"}' % ("字" * 2001), {}, None),
     ],
 )
 def test_review_accepts_only_explicit_plain_text_decisions(raw, attrs, expected):
@@ -778,9 +802,8 @@ def test_central_handoff_policy_denies_evaluation_and_each_segment(tmp_path, mon
     assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 1
 
 
-@pytest.mark.parametrize("wait_for_reply", [False, True])
 def test_terminate_closes_admission_before_pending_target_resolution(
-    tmp_path, monkeypatch, review_calls, wait_for_reply,
+    tmp_path, monkeypatch, review_calls,
 ):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
@@ -797,12 +820,12 @@ def test_terminate_closes_admission_before_pending_target_resolution(
 
         monkeypatch.setattr(plugin, "_resolve_send_target", lookup)
         pending = asyncio.create_task(plugin.whale_handoff_to_chat(
-            _event(), "200", "测试", wait_for_reply=wait_for_reply,
+            _event(), "200", "测试",
         ))
         await resolving.wait()
         await plugin.terminate()
         assert "不能接收" in await plugin.whale_handoff_to_chat(
-            _event(), "200", "测试", wait_for_reply=wait_for_reply,
+            _event(), "200", "测试",
         )
         resume.set()
         assert "不能接收" in await pending

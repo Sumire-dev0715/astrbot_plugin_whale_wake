@@ -9,13 +9,15 @@
 - ``blocks``           拉黑：按 platform_id + sender_id 记；
 - ``deferred_handoffs`` 待交接：限量且到期，交给目标的真实模型回合；
 - ``thread_messages``   递话线程：按 thread_id 记双方来回的内容，24 小时后到期；
+- ``line_threads``      未回复线：按「来源→目标」记连续评估没回的轮次，24 小时后清；
 - ``send_streaks``     连发计数：主动发消息时对方一直没回的连发条数；
 - ``meta``             模式版本、睡眠状态，以及见过的私聊对象（称呼）也放这里。
 
 睡眠/唤醒用 ``meta``、``pending_wakes``、``unread`` 三张表；发给别的私聊
-用 ``send_streaks`` 与 ``meta`` 里的 ``peer:`` 项；管理页只读这些表并做
-解封/取消，不改已有列的含义。行动记录默认保留 ``action_keep_days`` 天
-（0 表示永久），由 main.py 在加载完成后异步调用 :meth:`StateStore.purge_old_actions`。
+用 ``send_streaks`` 与 ``meta`` 里的 ``peer:`` 项；递话评估的未回复计数用
+``line_threads``；管理页只读这些表并做解封/取消，不改已有列的含义。行动
+记录默认保留 ``action_keep_days`` 天（0 表示永久），由 main.py 在加载完成
+后异步调用 :meth:`StateStore.purge_old_actions`。
 """
 
 from __future__ import annotations
@@ -64,6 +66,12 @@ MAX_MAX_HANDOFF_TURNS = 20
 DEFAULT_THREAD_REPLY_DELAY_SECONDS = 10
 MIN_THREAD_REPLY_DELAY_SECONDS = 0
 MAX_THREAD_REPLY_DELAY_SECONDS = 120
+DEFAULT_NO_REPLY_NOTIFICATION = True
+DEFAULT_NO_REPLY_MESSAGE = "（系统提醒）你发出的递话，对方一直没有回应。"
+MAX_SILENT_MESSAGE_CHARS = 300
+DEFAULT_MAX_NO_REPLY_ROUNDS = 2
+MIN_MAX_NO_REPLY_ROUNDS = 1
+MAX_MAX_NO_REPLY_ROUNDS = 20
 DEFAULT_ACTION_KEEP_DAYS = 365
 ACTION_KEEP_FOREVER = 0
 # 清理行动记录时每批删除的条数：分批提交，别让一次 DELETE 长时间占住写锁
@@ -223,6 +231,15 @@ CREATE TABLE IF NOT EXISTS thread_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_thread_id ON thread_messages (thread_id);
 CREATE INDEX IF NOT EXISTS idx_thread_target ON thread_messages (platform_id, target_umo);
+CREATE TABLE IF NOT EXISTS line_threads (
+    platform_id TEXT NOT NULL,
+    source_umo TEXT NOT NULL,
+    target_umo TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT '',
+    no_reply_streak INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (platform_id, source_umo, target_umo)
+);
 CREATE TABLE IF NOT EXISTS send_streaks (
     platform_id TEXT NOT NULL,
     umo TEXT NOT NULL,
@@ -421,6 +438,59 @@ def read_thread_reply_delay_seconds(config) -> int:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SilentModeConfig:
+    """静默模式的读取结果：是否通知、通知正文、连续多少轮才通知。"""
+
+    notify: bool
+    message: str
+    max_rounds: int
+
+
+def _config_bool(section, key: str, default: bool) -> bool:
+    """读一个布尔项；字符串按常见写法解析，读不出时用默认值。"""
+    value = section.get(key, default) if isinstance(section, Mapping) else default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "off", "")
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
+def _silent_message(value) -> str:
+    """通知正文压成单行并限制长度；空串回落默认值。"""
+    message = " ".join(str(value or "").split())
+    if not message:
+        return DEFAULT_NO_REPLY_MESSAGE
+    return message[:MAX_SILENT_MESSAGE_CHARS]
+
+
+def read_silent_mode(config) -> SilentModeConfig:
+    """读静默模式配置；兼容顶层与「鲸醒」分组两种放法。
+
+    ``no_reply_notification`` 默认开；``no_reply_message`` 压成单行、最多
+    300 字，空串回落默认提醒；``max_no_reply_rounds`` 默认 2，范围 1–20。
+    """
+    section = _config_value(config, "silent_mode", {})
+    if not isinstance(section, Mapping):
+        section = {}
+    raw_rounds = section.get("max_no_reply_rounds", DEFAULT_MAX_NO_REPLY_ROUNDS)
+    try:
+        rounds = int(float(raw_rounds))
+    except (TypeError, ValueError, OverflowError):
+        rounds = DEFAULT_MAX_NO_REPLY_ROUNDS
+    rounds = max(MIN_MAX_NO_REPLY_ROUNDS, min(MAX_MAX_NO_REPLY_ROUNDS, rounds))
+    return SilentModeConfig(
+        notify=_config_bool(
+            section, "no_reply_notification", DEFAULT_NO_REPLY_NOTIFICATION,
+        ),
+        message=_silent_message(section.get("no_reply_message", DEFAULT_NO_REPLY_MESSAGE)),
+        max_rounds=rounds,
+    )
+
+
 def read_action_keep_days(config) -> int:
     """行动记录保留天数；默认 365，0 或负数表示永久保留。"""
     return _config_int(
@@ -447,6 +517,12 @@ def _pending_from_row(row) -> PendingWake:
 
 @dataclass(frozen=True, slots=True)
 class DeferredHandoff:
+    """一条待交接资料。
+
+    ``is_feedback`` 只用于读取旧队列里的回传；递话评估不再产生回传，
+    这个字段进入只读兼容期。
+    """
+
     note: str
     is_feedback: bool = False
 
@@ -740,6 +816,8 @@ class StateStore:
     def _prune_handoffs(conn: sqlite3.Connection, now: float) -> None:
         conn.execute("DELETE FROM deferred_handoffs WHERE expires_at <= ?", (now,))
         conn.execute("DELETE FROM thread_messages WHERE expires_at <= ?", (now,))
+        # 未回复线同样 24 小时过期，避免长期只增不减
+        conn.execute("DELETE FROM line_threads WHERE updated_at <= ?", (now - THREAD_TTL_SECONDS,))
 
     @staticmethod
     def _insert_deferred(
@@ -760,7 +838,11 @@ class StateStore:
     def queue_feedback(
         self, platform_id: str, source_umo: str, target_umo: str, note: str,
     ) -> bool:
-        """把一条回传写进 target_umo 的待读收件箱，随目标下条真实消息读取。"""
+        """把一条回传写进 target_umo 的待读收件箱，随目标下条真实消息读取。
+
+        已无生产入口：递话评估不再产生回传。保留给旧队列读取与兼容测试，
+        旧记录 24 小时后自然清空。
+        """
         with closing(self._connect()) as conn, conn:
             now = time.time()
             self._prune_handoffs(conn, now)
@@ -1194,6 +1276,11 @@ class StateStore:
                 "DELETE FROM deferred_handoffs WHERE platform_id = ? AND (target_umo = ? OR source_umo = ?)",
                 (platform_id, umo, umo),
             )
+            # 拉黑任一方时，相关的未回复线也一并清掉，和待交接保持同一语义。
+            conn.execute(
+                "DELETE FROM line_threads WHERE platform_id = ? AND (source_umo = ? OR target_umo = ?)",
+                (platform_id, umo, umo),
+            )
             conn.commit()
             return cursor.rowcount > 0
 
@@ -1299,8 +1386,7 @@ class StateStore:
     def reset_send_streak(self, platform_id: str, umo: str) -> None:
         """对方有回应了：连发计数清零。没有记录时不写库。
 
-        回应有两种，都调这里：这个会话来了真实用户消息，或者对方在递话
-        评估的 decision.reply 里回了话。
+        只有这个会话来了真实用户消息才算回应；递话评估不再产生回传。
         """
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -1312,5 +1398,76 @@ class StateStore:
             conn.execute(
                 "DELETE FROM send_streaks WHERE platform_id = ? AND umo = ?",
                 (str(platform_id or ""), str(umo or "")),
+            )
+            conn.commit()
+
+    # -------------------------------------------------- 未回复计数（按线）
+
+    def get_no_reply_streak(
+        self, platform_id: str, source_umo: str, target_umo: str
+    ) -> int:
+        """这条「来源→目标」的线连续几轮评估没有给目标用户开口。
+
+        超过 24 小时没有更新的记录视为过期，返回 0 并顺手删掉。
+        """
+        ttl = 24 * 3600
+        now = time.time()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT no_reply_streak, updated_at FROM line_threads "
+                "WHERE platform_id = ? AND source_umo = ? AND target_umo = ?",
+                (str(platform_id or ""), str(source_umo or ""), str(target_umo or "")),
+            ).fetchone()
+            if row is None:
+                return 0
+            if now - float(row["updated_at"]) > ttl:
+                conn.execute(
+                    "DELETE FROM line_threads "
+                    "WHERE platform_id = ? AND source_umo = ? AND target_umo = ?",
+                    (str(platform_id or ""), str(source_umo or ""), str(target_umo or "")),
+                )
+                conn.commit()
+                return 0
+        return int(row["no_reply_streak"])
+
+    def bump_no_reply_streak(
+        self,
+        platform_id: str,
+        source_umo: str,
+        target_umo: str,
+        *,
+        thread_id: str = "",
+        ts: float | None = None,
+    ) -> int:
+        """一轮评估没开口后计数 +1，返回新计数；``thread_id`` 只记最近一条线程。"""
+        moment = time.time() if ts is None else float(ts)
+        current = self.get_no_reply_streak(platform_id, source_umo, target_umo)
+        streak = current + 1
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO line_threads "
+                "(platform_id, source_umo, target_umo, thread_id, no_reply_streak, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    str(platform_id or ""),
+                    str(source_umo or ""),
+                    str(target_umo or ""),
+                    str(thread_id or ""),
+                    streak,
+                    moment,
+                ),
+            )
+            conn.commit()
+        return streak
+
+    def reset_no_reply_streak(
+        self, platform_id: str, source_umo: str, target_umo: str
+    ) -> None:
+        """这条线有了开口或已通知过：未回复计数清零。没有记录时不写库。"""
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "DELETE FROM line_threads "
+                "WHERE platform_id = ? AND source_umo = ? AND target_umo = ?",
+                (str(platform_id or ""), str(source_umo or ""), str(target_umo or "")),
             )
             conn.commit()

@@ -6,6 +6,9 @@
 - 统一八个模型工具的 `whale_*` 命名，更新私聊和交接评估提示词。
 - P0 重构：参数简化为 wait_for_reply，内部策略改名为 feedback/thread，提示词恢复关键约束。
 - 交接评估的 payload 补上 `handoff_from`（来源 QQ）和 `handoff_from_name`（来源昵称），目标方可以结合自己的记忆判断这条递话的来源是否可信。交接评估提示上限从 400 字提到 500 字，给这段说明留位置。
+- 递话评估改为普通回合：`Decision` 删除 `reply`，评估保留工具与多轮思考（`step_until_done`），输出仍静默；删除 `thread_wake_text` 与每轮回传唤醒。评估回合只保留只读工具，发消息、睡觉、拉黑、跳过与 shell/python/文件工具一律摘掉。
+- 新增 `silent_mode` 配置与 `line_threads.no_reply_streak`：同一条「来源→目标」的线连续 `max_no_reply_rounds` 次评估没有开口时，按 `no_reply_notification` / `no_reply_message` 向来源投一条静默提醒，投递成功后计数清零。
+- `queue_feedback` / `DeferredHandoff.is_feedback` 进入只读兼容期：不再有生产入口，旧队列记录 24 小时后自然清空。
 
 ## v0.1.0-dev.2
 

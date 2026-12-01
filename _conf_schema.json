@@ -2,7 +2,7 @@
   "wake": {
     "type": "object",
     "description": "鲸醒",
-    "hint": "配置管理员唤醒指令、可选的睡眠申请时间和私聊排队。",
+    "hint": "配置管理员唤醒指令、可选的睡眠申请时间、私聊排队与递话线程。",
     "items": {
       "wake_command": {
         "description": "唤醒指令",
@@ -66,6 +66,36 @@
         "type": "int",
         "hint": "插件加载完成后异步删除更早的行动记录，不阻塞启动。默认保留 365 天；填 0 表示永久保留。",
         "default": 365
+      }
+    }
+  },
+  "silent_mode": {
+    "type": "object",
+    "description": "静默模式",
+    "hint": "递话评估连续多轮没有给它的用户开口时，是否向来源会话发一条静默提醒。",
+    "items": {
+      "no_reply_notification": {
+        "description": "未回复时通知来源",
+        "type": "bool",
+        "hint": "目标会话连续 max_no_reply_rounds 次评估都没有开口时，向来源会话投一条静默提醒（来源模型可见，用户看不到）。",
+        "default": true
+      },
+      "no_reply_message": {
+        "description": "未回复提醒正文",
+        "type": "string",
+        "hint": "提醒来源模型用的正文；留空时使用默认值，最多 300 字。",
+        "default": "（系统提醒）你发出的递话，对方一直没有回应。"
+      },
+      "max_no_reply_rounds": {
+        "description": "连续未回复轮次",
+        "type": "int",
+        "hint": "连续多少轮评估都没有开口才通知一次；通知投递成功后计数清零。默认 2，范围 1–20。",
+        "default": 2,
+        "slider": {
+          "min": 1,
+          "max": 20,
+          "step": 1
+        }
       }
     }
   }

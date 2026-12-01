@@ -39,7 +39,8 @@ def test_collect_sizes_has_required_fields():
     assert sizes["total"] <= 1200
     assert sizes["limit"] == 1200
     assert sizes["review_guidance"] > 0
-    assert sizes["review_total"] > sizes["review_guidance"]
+    # 评估已是普通回合，不再有按通道追加的说明。
+    assert sizes["review_total"] == sizes["review_guidance"]
     assert sizes["review_total"] <= 500
 
 
@@ -106,7 +107,7 @@ def test_cli_json_output():
     }
     assert payload["total"] <= 1200
     assert payload["within_limit"] is True
-    assert 0 < payload["review_guidance"] < payload["review_total"] <= 500
+    assert 0 < payload["review_guidance"] == payload["review_total"] <= 500
     assert payload["review_within_limit"] is True
 
 

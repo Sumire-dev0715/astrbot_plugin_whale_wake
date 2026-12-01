@@ -31,7 +31,7 @@ AstrBot 的私聊插件：让她自己决定这一轮回不回、什么时候睡
 | `whale_start_sleep(until, reason, choice)` | 申请整机睡眠，或表达当前私聊的睡眠意见。`choice` 默认 `request`，`until` 留空表示等叫醒 |
 | `whale_schedule_wakeup(at, minutes, note, window_minutes, times)` | 约一次唤醒，返回编号。`at` 给时间点，或者 `minutes` 给几分钟后；`note` 是醒来时告诉她的话。给了 `window_minutes`（最多 1440）和 `times`（最多 5），就在这段时间里随机醒几次 |
 | `whale_cancel_wakeup(id)` | 取消一个约好的唤醒 |
-| `whale_handoff_to_chat(target, intent, reason, wait_for_reply)` | 交接给另一个私聊。`target` 填纯数字 QQ 号。`reason` 仅进行动记录。`wait_for_reply` 默认 `false`：纯递话，对方可留反馈；`true`：走线程回传，对方回复后自动续接唤醒 |
+| `whale_handoff_to_chat(target, intent, reason, wait_for_reply)` | 交接给另一个私聊。`target` 填纯数字 QQ 号。`reason` 仅进行动记录。`wait_for_reply` 默认 `false`：纯递话，目标只做一次独立评估；`true`：建/续递话线程，记录可被 `whale_read_thread` 查看 |
 | `whale_block_contact(target, reason)` | 拉黑。`target` 是 QQ 号或当前会话里的人名，留空就是当前这个人 |
 | `whale_unblock_contact(target)` | 解除拉黑。`target` 是 QQ 号或黑名单里的名字，在别的私聊里也能用 |
 | `whale_list_actions(start, end, limit)` | 按时间段查自己的行动记录，每次最多 50 条 |
@@ -41,7 +41,7 @@ AstrBot 的私聊插件：让她自己决定这一轮回不回、什么时候睡
 ## 上限
 
 - **约唤醒**：每个会话最多挂 3 个，同一个机器人最多 10 个。一个不定时计划算一个，最多醒 5 次，区间不超过 24 小时。超过上限的调用被拒绝。对方回了消息，约好的唤醒不会自动取消，由她自己决定。
-- **连发**：对同一个人主动发的消息，`whale_handoff_to_chat` 和自我唤醒那一轮发出的回复都算，对方一直没回时最多 2 条，对方回了就清零。已经连发 2 条时，到点的自我唤醒不发起，行动记录里记一条"对方没回，跳过"。
+- **连发**：对同一个人主动发的消息，`whale_handoff_to_chat` 和自我唤醒那一轮发出的回复都算，对方一直没回时最多 2 条，这个会话来了真实用户消息就清零。已经连发 2 条时，到点的自我唤醒不发起，行动记录里记一条"对方没回，跳过"。
 - **排队**：一条消息排队超过 `global_wait_timeout`（默认 120 秒），或者一轮跑了超过 `global_lease`（默认 600 秒），就先放行下一条，并在日志里记一条 warning。
 
 ## 睡着和醒来
@@ -68,9 +68,11 @@ AstrBot 的私聊插件：让她自己决定这一轮回不回、什么时候睡
 
 - `whale_handoff_to_chat` 只能发给这个机器人私聊过的人，不能发给当前这个会话。用对方的纯数字 QQ 号指定目标。
 - 交接立即安排独立评估，即使机器人正在睡眠也照常执行，睡眠状态保持原样。评估使用目标私聊的模型配置、人格、历史及已启用的鲸群记忆。目标可以选择发送或跳过，行动记录会记下简短原因。
+- 评估是普通回合：可以使用工具（只保留只读工具，不能发消息、睡觉、拉黑或写文件）、多轮思考，整轮输出仍然静默，不会发到任何私聊。决策 JSON 只有 `decision`、`message`、`reason` 三个字段，不再有 `reply`；没有反馈收件箱，也不会每轮唤醒来源。
 - **wait_for_reply 参数详解**：
-  - `false`（默认）：纯递话。目标可在决策 JSON 的 `reply` 字段留下最多 300 字的反馈，反馈进来源的反馈收件箱，留给来源的下一次真实模型回合；有效期 24 小时，每个目标最多积压 3 条，全插件最多 100 条。拉黑任一方时相关反馈清除。
-  - `true`：线程回传。新建一条递话线程；目标的回传写进线程（同为 `reply` 字段，但立即投递）并触发来源的下一轮唤醒，可以用 `whale_read_thread` 查看完整线程记录。
+  - `false`（默认）：纯递话。不建线程，目标只做一次独立评估，不会回传。
+  - `true`：建/续递话线程。目标的来意记录写进线程，可以用 `whale_read_thread` 查看完整记录；同样没有回传和自动续接唤醒。
+- **连续未回复**：同一条「来源→目标」的线连续 `max_no_reply_rounds` 次评估都没有开口时，如果 `silent_mode.no_reply_notification` 开着，向来源会话投一条 `no_reply_message` 静默提醒。提醒复用线程回合的收尾（来源模型可见、用户看不到、不写历史）；投递成功后计数清零，投递失败留到下一轮重试。计数按线记在 `line_threads` 表里，24 小时过期；拉黑任一方时清除。
 - 只能发文字。AstrBot 内置的 `send_message_to_user` 在 WebUI 里关不掉，插件在每一轮里把它从工具列表去掉了（私聊和群聊都去掉），所以她暂时发不了图片和文件。AstrBot 自己的定时任务和后台任务的结果投递不经过插件的钩子，不受影响。
 - 行动记录里只记发给了谁，不记正文。
 
@@ -90,7 +92,7 @@ AstrBot 的私聊插件：让她自己决定这一轮回不回、什么时候睡
 
 ## 配置项
 
-都在插件配置的「鲸醒」分组里：
+排队、唤醒与递话设置都在插件配置的「鲸醒」分组里；静默模式 `silent_mode` 是顶层分组。
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
@@ -98,6 +100,12 @@ AstrBot 的私聊插件：让她自己决定这一轮回不回、什么时候睡
 | `sleep_request_times` | `[]` | 可选的一次性申请时间列表，每项填本机时间 `YYYY-MM-DD HH:MM` |
 | `global_wait_timeout` | 120 | 排队等待的上限（秒），超过就先放行，并记 warning |
 | `global_lease` | 600 | 一轮最长占用多久（秒），超过就先放行下一条，只在模型卡住时兜底 |
+| `max_handoff_turns` | 10 | 一条递话线程最多来回多少条消息（双向合计），范围 1–20 |
+| `thread_reply_delay_seconds` | 10 | 递话提醒投递前等多久（秒），范围 0–120 |
+| `action_keep_days` | 365 | 行动记录保留天数；0 表示永久 |
+| `silent_mode.no_reply_notification` | `true` | 连续多轮没有开口时是否通知来源 |
+| `silent_mode.no_reply_message` | `（系统提醒）你发出的递话，对方一直没有回应。` | 通知正文，压成单行、最多 300 字；留空用默认值 |
+| `silent_mode.max_no_reply_rounds` | 2 | 连续多少轮评估没有开口才通知一次，范围 1–20 |
 
 ## 已知限制
 
@@ -116,7 +124,7 @@ python scripts/compare_with_astrbot.py   # 分段结果和 AstrBot 自己的代�
 
 代码分三块：`core/` 是不依赖 AstrBot 的逻辑，可以单独测试；`main.py` 对接 AstrBot 的钩子、工具和指令；`web_api.py` 和 `pages/wake/` 是管理页。分段的代码来自「主动消息补记」v1.2.1。
 
-`core/session_lock.py` 复用 AstrBot 的会话锁。`core/handoff.py` 对接 AstrBot 4.29.4 的主代理构建器，在独立评估中禁用工具和流式输出。
+`core/session_lock.py` 复用 AstrBot 的会话锁。`core/handoff.py` 对接 AstrBot 4.29.4 的主代理构建器：评估回合保留只读工具、多轮思考与静默输出。
 
 ## License
 
