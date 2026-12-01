@@ -803,6 +803,41 @@ def test_thread_wake_is_skipped_when_the_source_hit_the_send_cap(tmp_path, monke
     assert star_tools.committed_events == []
 
 
+def test_target_reply_clears_its_unanswered_cap_so_a_relay_can_continue(
+    tmp_path, monkeypatch, sleeps
+):
+    """对方在评估的 reply 里回了话，就不该再被「连发已达上限」拦住。
+
+    连发计数记的是「主动推了、对方没回」，reply 不是目标会话的真实用户
+    消息，走不到门卫那处清零，得在评估收尾时自己清；否则两个会话来回
+    接力会在第三次递话被 MAX_UNANSWERED_SENDS 挡住。
+    """
+    plugin, manager, _ = _plugin(tmp_path)
+    _chat(manager, "200")
+    target = _umo("200")
+    # 前两次递话把目标侧的未回复计数推满。
+    plugin.store.bump_send_streak(PLATFORM, target)
+    plugin.store.bump_send_streak(PLATFORM, target)
+    assert plugin.wake_runtime.proactive_streak(PLATFORM, target) >= 2
+
+    handoff = _handoff(handoff_strategy="thread", thread_id="thread-relay", turn=2)
+    plugin.store.write_thread_message(
+        "thread-relay", PLATFORM, _umo("123"), target, 1, "我报 1，你回 2"
+    )
+
+    async def review(context, handoff, self_id, **kwargs):
+        return handoffs.Decision("", "接力", reply="2"), "aiocqhttp"
+
+    monkeypatch.setattr(handoffs, "review", review)
+    run(plugin._review_handoff(handoff))
+
+    # 回传落进线程，目标侧计数被清零，下一捧递话不会被上限挡住。
+    assert [(m.source_umo, m.content) for m in plugin.store.read_thread_messages("thread-relay")][-1] == (
+        target, "2",
+    )
+    assert plugin.store.get_send_streak(PLATFORM, target) == 0
+
+
 def test_blocking_the_target_during_the_delay_stops_the_thread_wake(tmp_path, monkeypatch):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")

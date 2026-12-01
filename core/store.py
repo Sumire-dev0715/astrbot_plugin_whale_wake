@@ -1297,7 +1297,11 @@ class StateStore:
         return streak
 
     def reset_send_streak(self, platform_id: str, umo: str) -> None:
-        """对方回了消息：连发计数清零。没有记录时不写库。"""
+        """对方有回应了：连发计数清零。没有记录时不写库。
+
+        回应有两种，都调这里：这个会话来了真实用户消息，或者对方在递话
+        评估的 decision.reply 里回了话。
+        """
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT 1 FROM send_streaks WHERE platform_id = ? AND umo = ?",

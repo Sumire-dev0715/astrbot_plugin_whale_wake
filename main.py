@@ -456,12 +456,7 @@ class WhaleWakePlugin(Star):
         # 对方回了一条真实消息：记下称呼（供交接和行动记录用），
         # 并把主动消息的连发计数清零（PLAN 3.13.6）。
         self._remember_peer(event)
-        try:
-            self.store.reset_send_streak(
-                event.get_platform_id(), event.unified_msg_origin
-            )
-        except Exception:  # noqa: BLE001 - 计数没清掉不影响这条消息
-            logger.warning(LOG_PREFIX + "清零连发计数失败")
+        self._clear_unanswered(event.get_platform_id(), event.unified_msg_origin)
         if not self.wake_runtime.is_sleeping(event.get_platform_id()):
             event.set_extra(handoffs.REAL_TURN, id(event))
             return
@@ -635,6 +630,17 @@ class WhaleWakePlugin(Star):
         self.wake_runtime.release_proactive(
             event.get_platform_id(), event.unified_msg_origin, token=token
         )
+
+    def _clear_unanswered(self, platform_id: str, umo: str) -> None:
+        """对端有回应了：清零这个会话的「主动推了但没回」计数（PLAN 3.13.6）。
+
+        两种回应都算，都走这一个入口：真实用户消息、递话评估里写了 reply。
+        计数清不掉只记日志，不影响当前这条消息或这次交接。
+        """
+        try:
+            self.store.reset_send_streak(platform_id, umo)
+        except Exception:  # noqa: BLE001 - 计数没清掉不影响当前这条消息
+            logger.warning(LOG_PREFIX + "清零连发计数失败")
 
     # ===================================================== 提示词与工具
 
@@ -1359,6 +1365,12 @@ class WhaleWakePlugin(Star):
                     return reviewed, reply_failed
                 if decision.reply:
                     reply_failed = not self._dispatch_handoff_reply(handoff, decision.reply)
+                    if not reply_failed:
+                        # 目标在评估里回了话，就是「对端有回应」：清零目标侧的
+                        # 未回复计数，否则连续递话会在 MAX_UNANSWERED_SENDS 处
+                        # 被当成单向刷屏挡住（reply 不是目标会话的真实用户消息，
+                        # 走不到门卫里的那处清零）。
+                        self._clear_unanswered(platform_id, target_umo)
                 if await manager.get_curr_conversation_id(target_umo) != cid:
                     return reviewed, reply_failed
                 if decision.message:
@@ -1469,10 +1481,7 @@ class WhaleWakePlugin(Star):
             delivered = await self._commit_wake_round(wake_round)
         except Exception:  # noqa: BLE001 - 投不出去只记日志，别拖垮整条交接
             delivered = False
-        if delivered:
-            # 线程回传成功投递 —— 视为对方有回应，清零来源的连发计数
-            self.store.reset_send_streak(handoff.platform_id, handoff.source_umo)
-        else:
+        if not delivered:
             self.wake_runtime.release_proactive(
                 handoff.platform_id, handoff.source_umo, token=wake_round
             )

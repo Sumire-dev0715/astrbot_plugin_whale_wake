@@ -448,7 +448,9 @@ def test_whale_handoff_to_chat_with_real_session_lock():
     assert payload["source_history"] == [{"role": "user", "content": "来源私聊的保密历史"}]
     assert payload["hooks"] == [[target, "有一件可分享的事", True]] * 7
     assert payload["adapter_outputs"] == 0
-    assert payload["streak"] == 2
+    # 最后两次递话里，目标都在评估的 reply 里回了话 —— 按 PLAN 3.13.6 这算
+    # 「对端有回应」，会清零目标侧的未回复计数；所以只有最后一条 send 记数。
+    assert payload["streak"] == 1
     assert [call["without_tools"] for call in payload["provider_calls"]] == [True] * 6
     for call in payload["provider_calls"]:
         assert call["session_id"] == target

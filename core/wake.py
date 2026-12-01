@@ -88,6 +88,8 @@ MAX_REPEAT_TIMES = 5
 MAX_WINDOW_SECONDS = 24 * 3600
 # 对方一直没回时，对同一个人最多连发几条主动消息（PLAN 3.13.6）：
 # whale_handoff_to_chat 与自我唤醒那一轮在原会话里发出的回复合计计数。
+# 「对方回了」有两种，都清零：这个会话来了真实用户消息，或者对方在递话
+# 评估的 reply 里回了话（统一走 main._clear_unanswered）。
 MAX_UNANSWERED_SENDS = 2
 # 已经发起、还没确认发出的主动消息按这个时长占住连发名额；管道把合成
 # 事件静默丢掉时预留自动作废，不会永久挡住后面的唤醒。
