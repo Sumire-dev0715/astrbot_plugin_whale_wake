@@ -732,7 +732,10 @@ def test_block_purges_pending_handoff_even_after_unblock(tmp_path, blocked_id):
         ('{"decision":"send","message":"你好","reason":"问候"}',
          {"result_chain": SimpleNamespace(chain=[object()])}, None),
         ('{"decision":"skip","message":"","reason":"已聊过","feedback":"可以记住"}', {}, None),
-        ('{"decision":"skip","message":"","reason":"已聊过","reply":"%s"}' % ("字" * 301), {}, None),
+        ('{"decision":"skip","message":"","reason":"已聊过","reply":"%s"}' % ("字" * 301), {},
+         handoffs.Decision("", "已聊过", "字" * 300)),
+        ('{"decision":"send","message":"你好","reason":"问候","reply":"%s"}' % ("字" * 301), {},
+         handoffs.Decision("你好", "问候", "字" * 300)),
         ('{"decision":"skip","message":"","reason":"已聊过","reply":["反馈"]}', {}, None),
     ],
 )
@@ -823,7 +826,7 @@ def test_target_outcome_details_are_private_even_in_source_without_feedback(tmp_
     plugin.store.remember_peer(PLATFORM, target_id, target_name)
 
     async def review(context, handoff, self_id):
-        assert handoff.handoff_strategy == "deferred"
+        assert handoff.handoff_strategy == "feedback"
         return handoffs.Decision("你好" if outcome == "send" else "", reason), "aiocqhttp"
 
     monkeypatch.setattr(handoffs, "review", review)
@@ -929,44 +932,6 @@ def test_feedback_inbox_binds_endpoints_and_survives_restart(tmp_path):
 
     run(scenario())
     assert context.sent_messages == []
-
-
-def test_reply_enqueue_is_atomic_bounded_and_expires(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
-    db = store.StateStore(tmp_path / "queue.sqlite3")
-    db.init()
-    monkeypatch.setattr(store, "MAX_DEFERRED_TOTAL", 3)
-    source, target = _umo("123"), _umo("200")
-    reply_id = db.open_handoff_reply(PLATFORM, source, target)
-    for peer in ("301", "302", "303"):
-        assert db.queue_handoff(PLATFORM, _umo(peer), source, "队列已满")
-    assert not db.queue_handoff(PLATFORM, source, target, "无法提交", reply_to_source=True)
-    assert not db.answer_handoff(reply_id, PLATFORM, target, source, "反馈")
-    assert db.handoff_reply_source(reply_id, PLATFORM, target) == source
-    claim, _ = db.claim_handoffs(PLATFORM, source)
-    db.settle_handoffs(claim, processed=True)
-
-    def attempt(index):
-        return db.answer_handoff(reply_id, PLATFORM, target, source, str(index))
-
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        assert sum(pool.map(attempt, range(8))) == 1
-    _, notes = db.claim_handoffs(PLATFORM, source)
-    assert len(notes) == 1 and notes[0].is_feedback and not notes[0].reply_to_handoff
-
-    reply_ids = [db.open_handoff_reply(PLATFORM, source, target) for _ in range(3)]
-    assert len(set(reply_ids)) == 3 and all(reply_ids)
-    assert not db.open_handoff_reply(PLATFORM, source, target)
-    assert not db.open_handoff_reply(PLATFORM, source, _umo("301"))
-    with sqlite3.connect(db.path) as conn:
-        conn.execute("UPDATE handoff_reply_requests SET expires_at = 0 WHERE id = ?", (reply_ids[0],))
-    assert not db.answer_handoff(reply_ids[0], PLATFORM, target, source, "过期")
-    assert db.open_handoff_reply(PLATFORM, source, _umo("301"))
-    db.add_block(PLATFORM, "123")
-    db.remove_block(PLATFORM, "123")
-    assert not db.handoff_reply_source(reply_ids[1], PLATFORM, target)
-    assert db.claim_handoffs(PLATFORM, source) == ("", [])
 
 
 def test_legacy_deferred_queue_migrates_and_stale_claim_cannot_ack_retry(tmp_path):

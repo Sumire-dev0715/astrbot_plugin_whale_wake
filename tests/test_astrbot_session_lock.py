@@ -256,8 +256,8 @@ async def deferred_probe(plugin, context):
     ]
     # 反馈已由评估回合的决策 JSON 写进来源收件箱。
     token, notes = plugin.store.claim_handoffs("aiocqhttp", SOURCE)
-    assert [(n.note, n.is_feedback, n.reply_to_handoff) for n in notes] == [
-        ("给来源的反馈", True, ""),
+    assert [(n.note, n.is_feedback) for n in notes] == [
+        ("给来源的反馈", True),
     ]
     plugin.store.settle_handoffs(token, processed=False)
     source = await StarTools.create_message(

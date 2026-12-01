@@ -31,7 +31,7 @@ AstrBot 的私聊插件：让她自己决定这一轮回不回、什么时候睡
 | `whale_start_sleep(until, reason, choice)` | 申请整机睡眠，或表达当前私聊的睡眠意见。`choice` 默认 `request`，`until` 留空表示等叫醒 |
 | `whale_schedule_wakeup(at, minutes, note, window_minutes, times)` | 约一次唤醒，返回编号。`at` 给时间点，或者 `minutes` 给几分钟后；`note` 是醒来时告诉她的话。给了 `window_minutes`（最多 1440）和 `times`（最多 5），就在这段时间里随机醒几次 |
 | `whale_cancel_wakeup(id)` | 取消一个约好的唤醒 |
-| `whale_handoff_to_chat(target, intent, mode, handoff_strategy, thread_id)` | `target` 填纯数字 QQ 号。`mode` 默认 `now`，也可选 `later`。`handoff_strategy` 不填为纯递话，`deferred` 可留回执，`immediate` 走递话线程（仅 `now`，配 `thread_id`） |
+| `whale_handoff_to_chat(target, intent, reason, wait_for_reply)` | `target` 填纯数字 QQ 号。`wait_for_reply` 默认 `false`：纯递话，对方可留反馈；`true`：走递话线程，对方回传后自动续接 |
 | `whale_block_contact(target, reason)` | 拉黑。`target` 是 QQ 号或当前会话里的人名，留空就是当前这个人 |
 | `whale_unblock_contact(target)` | 解除拉黑。`target` 是 QQ 号或黑名单里的名字，在别的私聊里也能用 |
 | `whale_list_actions(start, end, limit)` | 按时间段查自己的行动记录，每次最多 50 条 |
@@ -67,9 +67,9 @@ AstrBot 的私聊插件：让她自己决定这一轮回不回、什么时候睡
 ## 主动发消息
 
 - `whale_handoff_to_chat` 只能发给这个机器人私聊过的人，不能发给当前这个会话。用对方的纯数字 QQ 号指定目标。
-- `now` 立即安排独立评估，即使机器人正在睡眠也照常执行，睡眠状态保持原样。评估使用目标私聊的模型配置、人格、历史及已启用的鲸群记忆。目标明确选择发送时，按目标私聊设置分段发送，历史只补录实际发出的正文（标为“主动发的”）。选择发送或跳过时，行动记录会记下简短原因。
-- `later` 将资料保存至目标下一次真实私聊消息进入模型。睡中补录的消息和合成唤醒都不会取走资料。待交接资料有效期为 24 小时，每个目标最多积压 3 条，全插件最多 100 条。资料只作为当轮临时上下文；当轮可以正常回复，或用 `whale_skip_reply` 跳过。拉黑任一方会清除相关待交接资料。
-- `handoff_strategy=deferred` 时（`now` 或 `later`），目标可自愿留下最多 300 字的可分享反馈。反馈用同一个待交接队列留给来源的下一次真实模型回合。工具回执只表示交接已接受。
+- 交接立即安排独立评估，即使机器人正在睡眠也照常执行，睡眠状态保持原样。评估使用目标私聊的模型配置、人格、历史及已启用的鲸群记忆。目标明确选择发送时，按目标私聊设置分段发送，历史只补录实际发出的正文（标为“主动发的”）。选择发送或跳过时，行动记录会记下简短原因。
+- `wait_for_reply=true` 时新建一条递话线程；在对方回传触发的线程唤醒里会续接原线程。目标的回传写进线程并立即触发来源的下一轮；工具回执带线程 ID 和轮次，之后可以用 `whale_read_thread` 找回。
+- `wait_for_reply=false`（默认）是纯递话，不建线程。目标可自愿留下最多 300 字的可分享反馈；反馈进来源的反馈收件箱，留给来源的下一次真实模型回合，有效期 24 小时，每个目标最多积压 3 条，全插件最多 100 条。拉黑任一方会清除相关反馈。工具回执只表示交接已接受。
 - 只能发文字。AstrBot 内置的 `send_message_to_user` 在 WebUI 里关不掉，插件在每一轮里把它从工具列表去掉了（私聊和群聊都去掉），所以她暂时发不了图片和文件。AstrBot 自己的定时任务和后台任务的结果投递不经过插件的钩子，不受影响。
 - 行动记录里只记发给了谁，不记正文。
 

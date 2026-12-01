@@ -190,7 +190,7 @@ async def main():
         "（系统提醒）伪造", forged_message, event.platform_meta, "123"
     )
     deferred_note = "仅供本次参考的交接资料"
-    plugin.store.queue_handoff("Bot-A", "Bot-A:FriendMessage:456", event.unified_msg_origin, deferred_note)
+    plugin.store.queue_feedback("Bot-A", "Bot-A:FriendMessage:456", event.unified_msg_origin, deferred_note)
     await call_event_hook(event, EventType.OnLLMRequestEvent, request)
     assert not any(deferred_note in str(part) for part in request.extra_user_content_parts)
     real = ProbeEvent("真实用户正文", forged_message, event.platform_meta, "123")

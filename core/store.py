@@ -8,7 +8,6 @@
 - ``unread``           未读：睡着时收到的私聊消息按会话记数；
 - ``blocks``           拉黑：按 platform_id + sender_id 记；
 - ``deferred_handoffs`` 待交接：限量且到期，交给目标的真实模型回合；
-- ``handoff_reply_requests`` 交接回执权限：限量、到期、只用一次；
 - ``thread_messages``   递话线程：按 thread_id 记双方来回的内容，24 小时后到期；
 - ``send_streaks``     连发计数：主动发消息时对方一直没回的连发条数；
 - ``meta``             模式版本、睡眠状态，以及见过的私聊对象（称呼）也放这里。
@@ -211,14 +210,6 @@ CREATE TABLE IF NOT EXISTS deferred_handoffs (
     expires_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_deferred_target ON deferred_handoffs (platform_id, target_umo);
-CREATE TABLE IF NOT EXISTS handoff_reply_requests (
-    id TEXT PRIMARY KEY,
-    platform_id TEXT NOT NULL,
-    source_umo TEXT NOT NULL,
-    target_umo TEXT NOT NULL,
-    expires_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_handoff_reply_target ON handoff_reply_requests (platform_id, target_umo);
 CREATE TABLE IF NOT EXISTS thread_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id TEXT NOT NULL,
@@ -457,7 +448,6 @@ def _pending_from_row(row) -> PendingWake:
 @dataclass(frozen=True, slots=True)
 class DeferredHandoff:
     note: str
-    reply_to_handoff: str = ""
     is_feedback: bool = False
 
 
@@ -522,8 +512,6 @@ class StateStore:
                 conn.execute("ALTER TABLE deferred_handoffs ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''")
             if "claim_until" not in columns:
                 conn.execute("ALTER TABLE deferred_handoffs ADD COLUMN claim_until REAL NOT NULL DEFAULT 0")
-            if "reply_request_id" not in columns:
-                conn.execute("ALTER TABLE deferred_handoffs ADD COLUMN reply_request_id TEXT NOT NULL DEFAULT ''")
             if "is_feedback" not in columns:
                 conn.execute("ALTER TABLE deferred_handoffs ADD COLUMN is_feedback INTEGER NOT NULL DEFAULT 0")
             action_columns = {column["name"] for column in conn.execute("PRAGMA table_info(actions)")}
@@ -751,57 +739,23 @@ class StateStore:
     @staticmethod
     def _prune_handoffs(conn: sqlite3.Connection, now: float) -> None:
         conn.execute("DELETE FROM deferred_handoffs WHERE expires_at <= ?", (now,))
-        conn.execute("DELETE FROM handoff_reply_requests WHERE expires_at <= ?", (now,))
         conn.execute("DELETE FROM thread_messages WHERE expires_at <= ?", (now,))
 
     @staticmethod
     def _insert_deferred(
         conn: sqlite3.Connection, platform_id: str, source_umo: str, target_umo: str,
-        note: str, expires_at: float, *, reply_request_id: str = "", is_feedback: bool = False,
+        note: str, expires_at: float, *, is_feedback: bool = False,
     ) -> bool:
         cursor = conn.execute(
             "INSERT INTO deferred_handoffs "
-            "(platform_id, source_umo, target_umo, note, expires_at, reply_request_id, is_feedback) "
-            "SELECT ?, ?, ?, ?, ?, ?, ? "
+            "(platform_id, source_umo, target_umo, note, expires_at, is_feedback) "
+            "SELECT ?, ?, ?, ?, ?, ? "
             "WHERE (SELECT COUNT(*) FROM deferred_handoffs) < ? "
             "AND (SELECT COUNT(*) FROM deferred_handoffs WHERE platform_id = ? AND target_umo = ?) < ?",
-            (platform_id, source_umo, target_umo, note, expires_at, reply_request_id, is_feedback,
+            (platform_id, source_umo, target_umo, note, expires_at, is_feedback,
              MAX_DEFERRED_TOTAL, platform_id, target_umo, MAX_DEFERRED_PER_TARGET),
         )
         return cursor.rowcount == 1
-
-    @staticmethod
-    def _insert_reply_request(conn, request_id, platform_id, source_umo, target_umo, expires_at) -> bool:
-        cursor = conn.execute(
-            "INSERT INTO handoff_reply_requests (id, platform_id, source_umo, target_umo, expires_at) "
-            "SELECT ?, ?, ?, ?, ? "
-            "WHERE (SELECT COUNT(*) FROM handoff_reply_requests) < ? "
-            "AND (SELECT COUNT(*) FROM handoff_reply_requests WHERE platform_id = ? AND target_umo = ?) < ?",
-            (request_id, platform_id, source_umo, target_umo, expires_at,
-             MAX_DEFERRED_TOTAL, platform_id, target_umo, MAX_DEFERRED_PER_TARGET),
-        )
-        return cursor.rowcount == 1
-
-    def queue_handoff(
-        self, platform_id: str, source_umo: str, target_umo: str, note: str, *, reply_to_source: bool = False,
-    ) -> bool:
-        """排队一条 deferred 策略的待交接；immediate 仅 mode=now，不会进队列。"""
-        with closing(self._connect()) as conn, conn:
-            now = time.time()
-            expires_at = now + DEFERRED_TTL_SECONDS
-            self._prune_handoffs(conn, now)
-            request_id = uuid.uuid4().hex if reply_to_source else ""
-            if request_id and not self._insert_reply_request(
-                conn, request_id, platform_id, source_umo, target_umo, expires_at,
-            ):
-                return False
-            if self._insert_deferred(
-                conn, platform_id, source_umo, target_umo, note, expires_at, reply_request_id=request_id,
-            ):
-                return True
-            if request_id:
-                conn.execute("DELETE FROM handoff_reply_requests WHERE id = ?", (request_id,))
-            return False
 
     def queue_feedback(
         self, platform_id: str, source_umo: str, target_umo: str, note: str,
@@ -815,54 +769,6 @@ class StateStore:
                 now + DEFERRED_TTL_SECONDS, is_feedback=True,
             )
 
-    def open_handoff_reply(self, platform_id: str, source_umo: str, target_umo: str) -> str:
-        with closing(self._connect()) as conn, conn:
-            now = time.time()
-            self._prune_handoffs(conn, now)
-            request_id = uuid.uuid4().hex
-            if self._insert_reply_request(
-                conn, request_id, platform_id, source_umo, target_umo, now + DEFERRED_TTL_SECONDS,
-            ):
-                return request_id
-            return ""
-
-    def close_handoff_reply(self, request_id: str) -> None:
-        with closing(self._connect()) as conn, conn:
-            conn.execute("DELETE FROM handoff_reply_requests WHERE id = ?", (request_id,))
-
-    def handoff_reply_source(self, request_id: str, platform_id: str, target_umo: str) -> str:
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT source_umo FROM handoff_reply_requests "
-                "WHERE id = ? AND platform_id = ? AND target_umo = ? AND expires_at > ?",
-                (request_id, platform_id, target_umo, time.time()),
-            ).fetchone()
-            return str(row["source_umo"]) if row else ""
-
-    def answer_handoff(
-        self, request_id: str, platform_id: str, target_umo: str, source_umo: str, note: str,
-    ) -> bool:
-        """Consume a currently valid request only if the return note is queued."""
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            now = time.time()
-            self._prune_handoffs(conn, now)
-            key = (request_id, platform_id, target_umo, source_umo)
-            row = conn.execute(
-                "SELECT 1 FROM handoff_reply_requests "
-                "WHERE id = ? AND platform_id = ? AND target_umo = ? AND source_umo = ?",
-                key,
-            ).fetchone()
-            if not row or not self._insert_deferred(
-                conn, platform_id, target_umo, source_umo, note, now + DEFERRED_TTL_SECONDS, is_feedback=True,
-            ):
-                return False
-            conn.execute(
-                "DELETE FROM handoff_reply_requests "
-                "WHERE id = ? AND platform_id = ? AND target_umo = ? AND source_umo = ?", key,
-            )
-            return True
-
     def claim_handoffs(self, platform_id: str, target_umo: str) -> tuple[str, list[DeferredHandoff]]:
         """Lease available notes in FIFO order. Only the claim holder can settle them."""
         now = time.time()
@@ -875,12 +781,11 @@ class StateStore:
                 (token, now + DEFERRED_LEASE_SECONDS, platform_id, target_umo, now),
             )
             rows = conn.execute(
-                "SELECT note, is_feedback, COALESCE(requests.id, '') AS reply_id "
-                "FROM deferred_handoffs AS queue LEFT JOIN handoff_reply_requests AS requests "
-                "ON requests.id = queue.reply_request_id WHERE claim_token = ? ORDER BY queue.id",
+                "SELECT note, is_feedback FROM deferred_handoffs "
+                "WHERE claim_token = ? ORDER BY id",
                 (token,),
             ).fetchall()
-            return (token, [DeferredHandoff(row["note"], row["reply_id"], bool(row["is_feedback"]))
+            return (token, [DeferredHandoff(row["note"], bool(row["is_feedback"]))
                             for row in rows]) if rows else ("", [])
 
     def settle_handoffs(self, token: str, *, processed: bool) -> None:
@@ -890,11 +795,6 @@ class StateStore:
         with closing(self._connect()) as conn, conn:
             self._prune_handoffs(conn, time.time())
             if processed:
-                conn.execute(
-                    "DELETE FROM handoff_reply_requests WHERE id IN "
-                    "(SELECT reply_request_id FROM deferred_handoffs WHERE claim_token = ?)",
-                    (token,),
-                )
                 conn.execute("DELETE FROM deferred_handoffs WHERE claim_token = ?", (token,))
             else:
                 conn.execute(
@@ -1292,10 +1192,6 @@ class StateStore:
             umo = f"{platform_id}:FriendMessage:{sender_id}"
             conn.execute(
                 "DELETE FROM deferred_handoffs WHERE platform_id = ? AND (target_umo = ? OR source_umo = ?)",
-                (platform_id, umo, umo),
-            )
-            conn.execute(
-                "DELETE FROM handoff_reply_requests WHERE platform_id = ? AND (target_umo = ? OR source_umo = ?)",
                 (platform_id, umo, umo),
             )
             conn.commit()

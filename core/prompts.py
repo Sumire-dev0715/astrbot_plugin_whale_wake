@@ -28,7 +28,7 @@ def review_guidance(*, channel: str = "none") -> str:
         '最终只输出 JSON（其他不识别）：{"decision":"send|skip","message":"…","reply":"…","reason":"…"}。'
         "decision: 是否给当前用户发消息（send 或 skip）。"
         "message: 给当前用户的正文（send 时非空）；skip 时必须为空。"
-        "reply: 给来源的回传（可空，最多 300 字）；与 decision 无关，deferred 或 thread 时填充。"
+        "reply: 给来源的回传（可空，最多 300 字）；与 decision 无关，feedback 或 thread 时填充。"
         "reason: 决策原因（可空）；不附正文或隐私。"
     )
     if channel == "thread":
