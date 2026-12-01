@@ -1469,7 +1469,10 @@ class WhaleWakePlugin(Star):
             delivered = await self._commit_wake_round(wake_round)
         except Exception:  # noqa: BLE001 - 投不出去只记日志，别拖垮整条交接
             delivered = False
-        if not delivered:
+        if delivered:
+            # 线程回传成功投递 —— 视为对方有回应，清零来源的连发计数
+            self.store.reset_send_streak(handoff.platform_id, handoff.source_umo)
+        else:
             self.wake_runtime.release_proactive(
                 handoff.platform_id, handoff.source_umo, token=wake_round
             )
