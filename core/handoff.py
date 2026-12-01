@@ -27,6 +27,9 @@ TOOL_NAME = "whale_handoff_to_chat"
 MEMORY_READY = "whale_wake_handoff_memory_ready"
 MEMORY_PLUGIN = "astrbot_plugin_memory_pod"
 LEGACY_MEMORY_PLUGIN = "astrbot_plugin_memory_beyond"
+HANDOFF_STRATEGY_DEFERRED = "deferred"
+HANDOFF_STRATEGY_IMMEDIATE = "immediate"
+HANDOFF_STRATEGIES = (HANDOFF_STRATEGY_DEFERRED, HANDOFF_STRATEGY_IMMEDIATE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,10 +40,19 @@ class Handoff:
     sender_id: str
     peer_name: str
     intent: str
-    reply_to_source: bool = False
-    wait_for_reply: bool = False
+    handoff_strategy: str = HANDOFF_STRATEGY_DEFERRED
     thread_id: str = ""
     turn: int = 0
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.handoff_strategy, str)
+            or self.handoff_strategy not in HANDOFF_STRATEGIES
+        ):
+            raise ValueError(
+                f"handoff_strategy 只能是 {HANDOFF_STRATEGY_DEFERRED} 或 "
+                f"{HANDOFF_STRATEGY_IMMEDIATE}"
+            )
 
 
 def thread_wake_text(handoff: Handoff, reply: str, turn: int | None = None) -> str:
@@ -89,7 +101,7 @@ def reply_tool(callback) -> FunctionTool:
 
 
 def thread_reply_tool(callback) -> FunctionTool:
-    """Expose only the thread-reply operation during a wait_for_reply review."""
+    """Expose only the thread-reply operation during an immediate-strategy review."""
     return FunctionTool(
         name=TOOL_NAME,
         description="可选：把回传写进当前递话线程，并触发来源的下一轮。",
@@ -233,7 +245,9 @@ def prepare_review_request(
     payload = {"handoff_intent": handoff.intent}
     allow_feedback = bool(reply_id and callback is not None)
     allow_thread_reply = bool(
-        handoff.wait_for_reply and handoff.thread_id and callback is not None
+        handoff.handoff_strategy == HANDOFF_STRATEGY_IMMEDIATE
+        and handoff.thread_id
+        and callback is not None
     )
     if allow_feedback:
         payload["reply_to_handoff"] = reply_id
@@ -362,7 +376,8 @@ async def review(
             if allow_feedback:
                 event.set_extra(REPLY_IDS, frozenset({reply_id}))
             guidance = prompts.review_guidance(
-                allow_feedback=allow_feedback, wait_for_reply=allow_thread_reply,
+                allow_feedback=allow_feedback,
+                handoff_strategy=handoff.handoff_strategy,
             )
             req.system_prompt = f"{req.system_prompt}\n\n{guidance}"
             await built.reset_coro

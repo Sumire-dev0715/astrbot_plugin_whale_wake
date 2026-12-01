@@ -679,15 +679,16 @@ def test_later_survives_restart_and_only_reaches_next_real_target_request(tmp_pa
     assert context.sent_messages == []
 
 
-@pytest.mark.parametrize("reply_to_source", [False, True])
-def test_now_skip_records_reason_and_feedback_requires_opt_in(tmp_path, monkeypatch, reply_to_source):
+@pytest.mark.parametrize("handoff_strategy", ["", "deferred"])
+def test_now_skip_records_reason_and_feedback_requires_opt_in(tmp_path, monkeypatch, handoff_strategy):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
     feedback = "只有来源可以参考的反馈"
+    wants_feedback = handoff_strategy == "deferred"
 
     async def review(context, handoff, self_id, *, reply_id="", callback=None):
-        assert bool(reply_id) is reply_to_source
-        assert (callback is not None) is reply_to_source
+        assert bool(reply_id) is wants_feedback
+        assert (callback is not None) is wants_feedback
         if callback:
             event = _event("200")
             event.set_extra(handoffs.EVENT_EXTRA, True)
@@ -698,13 +699,13 @@ def test_now_skip_records_reason_and_feedback_requires_opt_in(tmp_path, monkeypa
 
     monkeypatch.setattr(handoffs, "review", review)
     assert "已交接" in run(_handoff_and_drain(
-        plugin, _event(), "200", "来意", reply_to_source=reply_to_source,
+        plugin, _event(), "200", "来意", handoff_strategy=handoff_strategy,
     ))
     record = plugin.store.query_actions()[0]
     assert (record.action, record.reason) == ("handoff_skipped", "已经聊过")
     assert not _notes(run(_target_request(plugin, _event("200"))))
     notes = _notes(run(_target_request(plugin, _event())))
-    assert bool(notes) is reply_to_source
+    assert bool(notes) is wants_feedback
     if notes:
         assert feedback in notes[0]["text"]
     assert context.sent_messages == []
@@ -836,7 +837,7 @@ def test_target_outcome_details_are_private_even_in_source_without_feedback(tmp_
     plugin.store.remember_peer(PLATFORM, target_id, target_name)
 
     async def review(context, handoff, self_id):
-        assert not handoff.reply_to_source
+        assert handoff.handoff_strategy == "deferred"
         return handoffs.Decision("你好" if outcome == "send" else "", reason), "aiocqhttp"
 
     monkeypatch.setattr(handoffs, "review", review)
@@ -921,7 +922,7 @@ def test_later_reply_binds_both_endpoints_and_survives_restart(tmp_path, monkeyp
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
     assert "已交接" in run(_handoff_and_drain(
-        plugin, _event(), "200", "来意", mode="later", reply_to_source=True,
+        plugin, _event(), "200", "来意", mode="later", handoff_strategy="deferred",
     ))
     plugin = make_plugin(tmp_path, context=context)
     plugin._silent_output = object()

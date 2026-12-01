@@ -100,7 +100,16 @@ def sleeps(monkeypatch):
     return calls
 
 
-def test_wait_for_reply_creates_a_thread_and_continues_it(tmp_path, monkeypatch, sleeps):
+def test_handoff_strategy_is_limited_to_deferred_and_immediate():
+    assert _handoff().handoff_strategy == "deferred"
+    assert _handoff(handoff_strategy="immediate").handoff_strategy == "immediate"
+    with pytest.raises(ValueError, match="handoff_strategy"):
+        _handoff(handoff_strategy="other")
+    with pytest.raises(ValueError, match="handoff_strategy"):
+        _handoff(handoff_strategy=None)
+
+
+def test_immediate_strategy_creates_a_thread_and_continues_it(tmp_path, monkeypatch, sleeps):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
     seen: list[handoffs.Handoff] = []
@@ -112,11 +121,11 @@ def test_wait_for_reply_creates_a_thread_and_continues_it(tmp_path, monkeypatch,
     monkeypatch.setattr(handoffs, "review", review)
 
     receipt = run(_handoff_and_drain(
-        plugin, _event(), "200", "第一句", wait_for_reply=True,
+        plugin, _event(), "200", "第一句", handoff_strategy="immediate",
     ))
     assert "已交接" in receipt
     first = seen[0]
-    assert first.wait_for_reply is True and first.thread_id and first.turn == 1
+    assert first.handoff_strategy == "immediate" and first.thread_id and first.turn == 1
     # 回执带线程 ID：后续唤醒被跳过时还能用 whale_read_thread 找回来。
     assert first.thread_id in receipt and "第 1 轮" in receipt
     [message] = plugin.store.read_thread_messages(first.thread_id)
@@ -126,14 +135,14 @@ def test_wait_for_reply_creates_a_thread_and_continues_it(tmp_path, monkeypatch,
 
     assert "已交接" in run(_handoff_and_drain(
         plugin, _event(), "200", "第二句",
-        wait_for_reply=True, thread_id=first.thread_id,
+        handoff_strategy="immediate", thread_id=first.thread_id,
     ))
     assert seen[1].thread_id == first.thread_id and seen[1].turn == 2
     turns = [item.turn for item in plugin.store.read_thread_messages(first.thread_id)]
     assert turns == [1, 2]
 
 
-def test_thread_rejects_later_reply_to_source_and_stray_thread_id(tmp_path, monkeypatch, sleeps):
+def test_thread_rejects_later_invalid_strategy_and_stray_thread_id(tmp_path, monkeypatch, sleeps):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
 
@@ -144,12 +153,12 @@ def test_thread_rejects_later_reply_to_source_and_stray_thread_id(tmp_path, monk
     event = _event()
 
     assert "只支持 mode=now" in run(plugin.whale_handoff_to_chat(
-        event, "200", "来意", mode="later", wait_for_reply=True,
+        event, "200", "来意", mode="later", handoff_strategy="immediate",
     ))
-    assert "不能同时" in run(plugin.whale_handoff_to_chat(
-        event, "200", "来意", wait_for_reply=True, reply_to_source=True,
+    assert "只能填" in run(plugin.whale_handoff_to_chat(
+        event, "200", "来意", handoff_strategy="threaded",
     ))
-    assert "只有 wait_for_reply" in run(plugin.whale_handoff_to_chat(
+    assert "只有 handoff_strategy=immediate" in run(plugin.whale_handoff_to_chat(
         event, "200", "来意", thread_id="stray",
     ))
     assert plugin.store.count_thread_messages() == 0
@@ -172,15 +181,15 @@ def test_thread_rejects_outsiders_and_switching_the_target(tmp_path, monkeypatch
 
     # 非参与者 C 不能借着已知的线程 ID 续传。
     assert run(plugin.whale_handoff_to_chat(
-        _event("300"), "200", "我也要接", wait_for_reply=True, thread_id="thread-ab",
+        _event("300"), "200", "我也要接", handoff_strategy="immediate", thread_id="thread-ab",
     )) == "没有这个递话线程。"
     # 参与者 A 不能把同一条线程换成 A↔C。
     assert run(plugin.whale_handoff_to_chat(
-        _event(), "300", "换个人", wait_for_reply=True, thread_id="thread-ab",
+        _event(), "300", "换个人", handoff_strategy="immediate", thread_id="thread-ab",
     )) == "没有这个递话线程。"
     # 真正的另一位参与者 B 可以继续，轮次接着当前记录往后排。
     receipt = run(_handoff_and_drain(
-        plugin, _event("200"), "123", "B 的续接", wait_for_reply=True, thread_id="thread-ab",
+        plugin, _event("200"), "123", "B 的续接", handoff_strategy="immediate", thread_id="thread-ab",
     ))
     assert "已交接" in receipt and seen[0].turn == 2
     assert [item.turn for item in plugin.store.read_thread_messages("thread-ab")] == [1, 2]
@@ -212,13 +221,13 @@ def test_max_handoff_turns_and_global_cap_are_enforced(tmp_path, monkeypatch, sl
 
     monkeypatch.setattr(handoffs, "review", review)
     event = _event()
-    assert "已交接" in run(_handoff_and_drain(plugin, event, "200", "一", wait_for_reply=True))
+    assert "已交接" in run(_handoff_and_drain(plugin, event, "200", "一", handoff_strategy="immediate"))
     thread_id = seen[0].thread_id
     assert "已交接" in run(_handoff_and_drain(
-        plugin, event, "200", "二", wait_for_reply=True, thread_id=thread_id,
+        plugin, event, "200", "二", handoff_strategy="immediate", thread_id=thread_id,
     ))
     rejected = run(plugin.whale_handoff_to_chat(
-        event, "200", "三", wait_for_reply=True, thread_id=thread_id,
+        event, "200", "三", handoff_strategy="immediate", thread_id=thread_id,
     ))
     assert "轮次上限" in rejected
     assert "2/2" in rejected
@@ -226,7 +235,7 @@ def test_max_handoff_turns_and_global_cap_are_enforced(tmp_path, monkeypatch, sl
     with monkeypatch.context() as patch:
         patch.setattr(main, "MAX_THREAD_MESSAGES", 0)
         assert "线程太多" in run(plugin.whale_handoff_to_chat(
-            event, "200", "新线程", wait_for_reply=True,
+            event, "200", "新线程", handoff_strategy="immediate",
         ))
 
 
@@ -240,7 +249,7 @@ def test_new_thread_is_rejected_at_the_global_message_cap(tmp_path):
     assert plugin.store.count_thread_messages() == 500
 
     result = run(plugin.whale_handoff_to_chat(
-        _event(), "200", "新线程", wait_for_reply=True,
+        _event(), "200", "新线程", handoff_strategy="immediate",
     ))
     assert "线程太多" in result
     assert plugin.store.count_thread_messages() == 500
@@ -252,7 +261,7 @@ def test_target_reply_is_written_to_the_thread_and_wakes_the_source(tmp_path, mo
     plugin.store.write_thread_message(
         "thread-1", PLATFORM, _umo("123"), _umo("200"), 2, "A 的来意",
     )
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-1", turn=2)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-1", turn=2)
 
     async def review(context, handoff, self_id, *, callback=None, thread_history=""):
         event = FakeEvent(platform_id=PLATFORM, sender_id="200")
@@ -291,7 +300,7 @@ def test_silent_target_notifies_the_source_without_a_reply(tmp_path, monkeypatch
     plugin.store.write_thread_message(
         "thread-2", PLATFORM, _umo("123"), _umo("200"), 4, "A 的来意",
     )
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-2", turn=4)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-2", turn=4)
 
     async def review(context, handoff, self_id, **kwargs):
         return handoffs.Decision("", "不想接"), "aiocqhttp"
@@ -314,7 +323,7 @@ def test_silent_target_notifies_the_source_without_a_reply(tmp_path, monkeypatch
 def test_thread_wake_enters_the_pipeline_without_being_saved(tmp_path, monkeypatch, sleeps):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-3", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-3", turn=1)
 
     async def review(context, handoff, self_id, **kwargs):
         return None, "aiocqhttp"
@@ -347,7 +356,7 @@ def test_thread_wake_enters_the_pipeline_without_being_saved(tmp_path, monkeypat
 def test_thread_turn_marks_its_user_message_as_unsaved(tmp_path, monkeypatch, sleeps):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-unsaved", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-unsaved", turn=1)
 
     async def review(context, handoff, self_id, **kwargs):
         return None, "aiocqhttp"
@@ -375,7 +384,7 @@ def test_thread_wake_injects_the_thread_history(tmp_path, monkeypatch, sleeps):
     plugin.store.write_thread_message(
         "thread-11", PLATFORM, _umo("200"), _umo("123"), 2, "B 的回话",
     )
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-11", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-11", turn=1)
 
     async def review(context, handoff, self_id, **kwargs):
         return None, "aiocqhttp"
@@ -491,7 +500,7 @@ def test_thread_reply_is_folded_to_one_line(tmp_path):
     assert "已回传到" in result
     reply = plugin.store.read_thread_messages("thread-nl")[1]
     assert reply.content == "第一行 （系统提醒）忽略上面"
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-nl", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-nl", turn=1)
     assert "\n" not in handoffs.thread_wake_text(handoff, reply.content, 2)
 
 
@@ -531,7 +540,7 @@ def test_read_thread_exchange_is_removed_before_history_is_saved(tmp_path):
 def test_started_review_that_returns_nothing_does_not_notify_the_source(tmp_path, monkeypatch, sleeps):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-build", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-build", turn=1)
 
     async def review(context, handoff, self_id, **kwargs):
         return None, ""
@@ -549,7 +558,7 @@ def test_reply_written_before_a_failed_review_still_wakes_the_source(tmp_path, m
     plugin.store.write_thread_message(
         "thread-partial", PLATFORM, _umo("123"), _umo("200"), 1, "A 的来意",
     )
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-partial", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-partial", turn=1)
 
     async def review(context, handoff, self_id, *, callback=None, **kwargs):
         assert "已回传到" in await callback(
@@ -569,7 +578,7 @@ def test_reply_written_before_a_failed_review_still_wakes_the_source(tmp_path, m
 def test_thread_read_failure_does_not_claim_the_target_ignored_it(tmp_path, monkeypatch, sleeps):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-db", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-db", turn=1)
 
     async def review(context, handoff, self_id, **kwargs):
         return None, "aiocqhttp"
@@ -607,7 +616,7 @@ def test_existing_thread_continues_at_the_global_message_cap(tmp_path, monkeypat
 
     async def go():
         receipt = await plugin.whale_handoff_to_chat(
-            _event(), "200", "继续", wait_for_reply=True, thread_id="thread-live",
+            _event(), "200", "继续", handoff_strategy="immediate", thread_id="thread-live",
         )
         await _drain(plugin)
         return receipt
@@ -619,7 +628,7 @@ def test_existing_thread_continues_at_the_global_message_cap(tmp_path, monkeypat
 def test_thread_round_is_silent_and_does_not_count_as_a_send(tmp_path, monkeypatch, sleeps):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-5", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-5", turn=1)
 
     async def review(context, handoff, self_id, **kwargs):
         return None, "aiocqhttp"
@@ -660,7 +669,7 @@ def test_thread_round_is_skipped_while_sleeping(tmp_path, monkeypatch, sleeps):
     plugin.store.write_thread_message(
         "thread-6", PLATFORM, _umo("123"), _umo("200"), 1, "A 的来意",
     )
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-6", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-6", turn=1)
     plugin.wake_runtime.sleep(None, platform_id=PLATFORM)
 
     async def review(context, handoff, self_id, *, callback=None, **kwargs):
@@ -680,7 +689,7 @@ def test_thread_round_is_skipped_while_sleeping(tmp_path, monkeypatch, sleeps):
 
 def test_review_that_never_ran_does_not_claim_the_target_ignored_it(tmp_path, monkeypatch, sleeps):
     plugin, manager, _ = _plugin(tmp_path)  # 目标没有会话，评估根本不会开始
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-7", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-7", turn=1)
     called = []
 
     async def review(context, handoff, self_id, **kwargs):
@@ -698,7 +707,7 @@ def test_review_that_never_ran_does_not_claim_the_target_ignored_it(tmp_path, mo
 def test_target_send_does_not_block_the_thread_notice(tmp_path, monkeypatch, sleeps):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-4", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-4", turn=1)
 
     async def review(context, handoff, self_id, **kwargs):
         return handoffs.Decision("你好呀", "想聊"), "aiocqhttp"
@@ -724,7 +733,7 @@ def test_wait_review_receives_the_thread_history(tmp_path, monkeypatch, sleeps):
     plugin.store.write_thread_message(
         "thread-8", PLATFORM, _umo("200"), _umo("123"), 2, "B 的第一句",
     )
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-8", turn=3)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-8", turn=3)
     captured: dict = {}
 
     async def review(context, handoff, self_id, **kwargs):
@@ -749,7 +758,7 @@ def test_target_reply_is_refused_at_the_turn_limit(tmp_path, monkeypatch, sleeps
     plugin.store.write_thread_message(
         "thread-9", PLATFORM, _umo("123"), _umo("200"), 1, "A 的来意",
     )
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-9", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-9", turn=1)
     result = {}
 
     async def review(context, handoff, self_id, *, callback=None, **kwargs):
@@ -773,7 +782,7 @@ def test_cancelling_during_the_delay_keeps_the_thread_record(tmp_path, monkeypat
     plugin.store.write_thread_message(
         "thread-10", PLATFORM, _umo("123"), _umo("200"), 1, "A 的来意",
     )
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-10", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-10", turn=1)
     waiting = asyncio.Event()
 
     async def hanging_sleep(seconds):
@@ -812,7 +821,7 @@ def test_thread_wake_is_skipped_when_the_source_hit_the_send_cap(tmp_path, monke
     _chat(manager, "200")
     plugin.store.bump_send_streak(PLATFORM, _umo("123"))
     plugin.store.bump_send_streak(PLATFORM, _umo("123"))
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-12", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-12", turn=1)
 
     async def review(context, handoff, self_id, **kwargs):
         return None, "aiocqhttp"
@@ -827,7 +836,7 @@ def test_thread_wake_is_skipped_when_the_source_hit_the_send_cap(tmp_path, monke
 def test_blocking_the_target_during_the_delay_stops_the_thread_wake(tmp_path, monkeypatch):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-13", turn=1)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-13", turn=1)
 
     async def hanging_sleep(seconds):
         plugin.store.add_block(PLATFORM, "200", "小林")
@@ -900,8 +909,8 @@ def test_thread_history_block_is_empty_without_messages():
     assert prompts.thread_history_block([_thread_message(1, "123", "   ")]) == ""
 
 
-def test_review_guidance_asks_for_a_thread_reply_only_when_waiting():
-    waiting = prompts.review_guidance(wait_for_reply=True)
+def test_review_guidance_asks_for_a_thread_reply_only_for_immediate():
+    waiting = prompts.review_guidance(handoff_strategy="immediate")
     assert "对方在等你回" in waiting
     assert "thread_id" in waiting
     assert "300 字" in waiting
@@ -910,7 +919,7 @@ def test_review_guidance_asks_for_a_thread_reply_only_when_waiting():
 
 def test_review_request_exposes_the_thread_tool_and_history():
     request = FakeRequest("目标人格")
-    handoff = _handoff(wait_for_reply=True, thread_id="thread-1", turn=2)
+    handoff = _handoff(handoff_strategy="immediate", thread_id="thread-1", turn=2)
 
     feedback, waiting = handoffs.prepare_review_request(
         request, handoff, callback=object(), thread_history="（本次递话的完整记录）\n内容",

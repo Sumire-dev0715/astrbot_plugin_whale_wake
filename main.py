@@ -1089,19 +1089,18 @@ class WhaleWakePlugin(Star):
     @filter.llm_tool(name="whale_handoff_to_chat")
     async def whale_handoff_to_chat(
         self, event: AstrMessageEvent, target: str = "", intent: str = "", reason: str = "",
-        mode: str = "now", reply_to_source: bool = False, reply_to_handoff: str = "",
-        wait_for_reply: bool = False, thread_id: str = "",
+        mode: str = "now", reply_to_handoff: str = "",
+        handoff_strategy: str = "", thread_id: str = "",
     ) -> str:
-        """交接来意，由目标私聊决定是否开口。
+        """交接来意，目标决定是否开口。
 
         Args:
-            target(string): 私聊过的对象的 QQ 号，只能用 ASCII 数字 0–9
-            intent(string): 可分享的来意与事实，勿附原话、隐私或成稿
-            reason(string): 可选简短原因，不附正文
-            mode(string): now 立即评估（默认）；later 等目标下次实际进模型
-            reply_to_source(bool): 可选，请目标留下回执
-            reply_to_handoff(string): 回执 ID，仅填此项与 intent
-            wait_for_reply(bool): 等对方回传，仅 now
+            target(string): 私聊对象 QQ 号，只能用 ASCII 数字 0–9
+            intent(string): 可分享的来意，勿附隐私或成稿
+            reason(string): 可选原因，不附正文
+            mode(string): now 立即评估（默认）；later 等下条真实消息
+            reply_to_handoff(string): 回执 ID，仅填此项
+            handoff_strategy(string): 留空纯递话；deferred 留回执；immediate 线程回传，仅 now
             thread_id(string): 续传时的线程 ID
         """
         if not self._is_private_user_event(event):
@@ -1113,8 +1112,8 @@ class WhaleWakePlugin(Star):
         thread_id = thread_id.strip()
         if reply_to_handoff != "":
             if (
-                target or reason or mode != "now" or reply_to_source is not False
-                or wait_for_reply is not False or thread_id
+                target or reason or mode != "now" or thread_id
+                or handoff_strategy not in ("", handoffs.HANDOFF_STRATEGY_DEFERRED)
             ):
                 return "回执仅填写 reply_to_handoff 与 intent。"
             return await self._answer_handoff(event, reply_to_handoff, intent)
@@ -1122,16 +1121,17 @@ class WhaleWakePlugin(Star):
             return "处理交接的回合不能再发起交接。"
         if (
             mode not in ("now", "later")
-            or not isinstance(reply_to_source, bool)
-            or not isinstance(wait_for_reply, bool)
+            or not isinstance(handoff_strategy, str)
+            or handoff_strategy not in ("", *handoffs.HANDOFF_STRATEGIES)
         ):
-            return "mode 只能填 now 或 later；reply_to_source 与 wait_for_reply 填 true 或 false。"
-        if wait_for_reply and mode == "later":
-            return "wait_for_reply 只支持 mode=now。"
-        if wait_for_reply and reply_to_source:
-            return "wait_for_reply 与 reply_to_source 不能同时使用。"
-        if thread_id and not wait_for_reply:
-            return "只有 wait_for_reply 的递话可以带 thread_id。"
+            return (
+                "mode 只能填 now 或 later；handoff_strategy 只能填 deferred 或 "
+                "immediate，留空表示纯递话。"
+            )
+        if handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE and mode == "later":
+            return "handoff_strategy=immediate 只支持 mode=now。"
+        if thread_id and handoff_strategy != handoffs.HANDOFF_STRATEGY_IMMEDIATE:
+            return "只有 handoff_strategy=immediate 的递话可以带 thread_id。"
         intent = intent.strip() if isinstance(intent, str) else ""
         if not intent or len(intent) > handoffs.MAX_NOTE_CHARS:
             return f"请填写 1 到 {handoffs.MAX_NOTE_CHARS} 字的可分享来意。"
@@ -1148,22 +1148,27 @@ class WhaleWakePlugin(Star):
         target_umo = f"{platform_id}:FriendMessage:{sender_id}"
         if target_umo == source_umo:
             return "这是当前私聊，可以直接在这轮开口。"
+        request_receipt = handoff_strategy == handoffs.HANDOFF_STRATEGY_DEFERRED
         turn = 0
-        if wait_for_reply:
+        if handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
             prepared = self._thread_round(platform_id, source_umo, target_umo, thread_id)
             if isinstance(prepared, str):
                 return prepared
             thread_id, turn = prepared
         handoff = handoffs.Handoff(
-            platform_id, source_umo, target_umo, sender_id, peer_name, intent, reply_to_source,
-            wait_for_reply, thread_id, turn,
+            platform_id, source_umo, target_umo, sender_id, peer_name, intent,
+            handoff_strategy=(
+                handoff_strategy or handoffs.HANDOFF_STRATEGY_DEFERRED
+            ),
+            thread_id=thread_id, turn=turn,
         )
         if self._handoff_blocked(handoff):
             return "目标私聊暂时不能接收交接。"
         if mode == "later":
             try:
                 if not self.store.queue_handoff(
-                    platform_id, source_umo, target_umo, intent, reply_to_source=reply_to_source,
+                    platform_id, source_umo, target_umo, intent,
+                    reply_to_source=request_receipt,
                 ):
                     return "待交接队列已满。"
             except Exception:  # noqa: BLE001 - queue errors stay local
@@ -1172,7 +1177,7 @@ class WhaleWakePlugin(Star):
         else:
             if self.wake_runtime.proactive_streak(platform_id, target_umo) >= MAX_UNANSWERED_SENDS:
                 return f"对方还没回复，主动联系已达 {MAX_UNANSWERED_SENDS} 次上限。"
-            if wait_for_reply:
+            if handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
                 try:
                     self.store.write_thread_message(
                         thread_id, platform_id, source_umo, target_umo, turn, intent,
@@ -1181,7 +1186,7 @@ class WhaleWakePlugin(Star):
                     logger.warning(LOG_PREFIX + "写入递话线程失败")
                     return "暂时不能保存递话线程。"
             reply_id = ""
-            if handoff.reply_to_source:
+            if request_receipt:
                 try:
                     reply_id = self.store.open_handoff_reply(platform_id, source_umo, target_umo)
                 except Exception:  # noqa: BLE001 - queue errors stay local
@@ -1203,7 +1208,7 @@ class WhaleWakePlugin(Star):
         )
         if mode == "later":
             return "已交接排队，目标下次真实消息进入模型时才会看到资料。"
-        if wait_for_reply:
+        if handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
             # 下一轮是合成唤醒，可能因为睡着/拉黑/连发上限/投递失败被跳过；
             # 回执带线程 ID，之后还能用 whale_read_thread 把内容找回来。
             return (
@@ -1401,7 +1406,7 @@ class WhaleWakePlugin(Star):
         platform_id, target_umo = handoff.platform_id, handoff.target_umo
         self.wake_runtime.sleep_requests.track(platform_id, target_umo)
         review_args: dict = {}
-        if reply_id or handoff.wait_for_reply:
+        if reply_id or handoff.handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
             async def reply(event, reply_to_handoff="", intent="", thread_id=""):
                 if thread_id and thread_id != handoff.thread_id:
                     return "没有可用的递话线程。"
@@ -1415,10 +1420,13 @@ class WhaleWakePlugin(Star):
             if reply_id:
                 review_args["reply_id"] = reply_id
             review_args["callback"] = reply
-            if handoff.wait_for_reply:
+            if handoff.handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
                 review_args["thread_history"] = self._thread_history_for(handoff)
         reviewed = await self._run_handoff_review(handoff, **review_args)
-        if not handoff.wait_for_reply or self._handoff_closed:
+        if (
+            handoff.handoff_strategy != handoffs.HANDOFF_STRATEGY_IMMEDIATE
+            or self._handoff_closed
+        ):
             return
         # 评估没跑完时不能替 B 说「没有回应」；但 B 在失败前写下的回传
         # 仍要交给 A，不能因为评估收尾失败就丢掉。读取失败时既不知道有没有

@@ -40,7 +40,7 @@ def test_collect_sizes_has_required_fields():
     assert sizes["limit"] == 1200
     assert sizes["review_guidance"] == max(
         len(prompts.review_guidance(allow_feedback=True)),
-        len(prompts.review_guidance(wait_for_reply=True)),
+        len(prompts.review_guidance(handoff_strategy="immediate")),
     ) > 0
     assert sizes["review_guidance"] < sizes["review_total"] <= sizes["review_limit"] == 400
     assert sizes["review_within_limit"] is True
@@ -48,7 +48,7 @@ def test_collect_sizes_has_required_fields():
     handoff = astrbot_stub.import_core("handoff")
     for guidance, tool in (
         (prompts.review_guidance(allow_feedback=True), handoff.reply_tool(None)),
-        (prompts.review_guidance(wait_for_reply=True), handoff.thread_reply_tool(None)),
+        (prompts.review_guidance(handoff_strategy="immediate"), handoff.thread_reply_tool(None)),
     ):
         tool_size = len(tool.name) + len(tool.description) + sum(
             len(prop["description"]) for prop in tool.parameters["properties"].values()

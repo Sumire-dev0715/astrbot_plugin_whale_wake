@@ -785,6 +785,7 @@ class StateStore:
     def queue_handoff(
         self, platform_id: str, source_umo: str, target_umo: str, note: str, *, reply_to_source: bool = False,
     ) -> bool:
+        """排队一条 deferred 策略的待交接；immediate 仅 mode=now，不会进队列。"""
         with closing(self._connect()) as conn, conn:
             now = time.time()
             expires_at = now + DEFERRED_TTL_SECONDS

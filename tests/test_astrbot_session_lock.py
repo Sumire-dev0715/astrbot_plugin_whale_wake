@@ -277,7 +277,7 @@ async def deferred_probe(plugin, context):
     from astrbot.core.platform.astr_message_event import event_context
 
     receipt = await plugin.whale_handoff_to_chat(
-        FakeEvent(), "200", INTENT, mode="later", reply_to_source=True,
+        FakeEvent(), "200", INTENT, mode="later", handoff_strategy="deferred",
     )
     assert "已交接" in receipt
     assert not plugin._handoff_tasks
@@ -372,8 +372,10 @@ async def main():
     SessionServiceManager.is_llm_enabled_for_session = staticmethod(llm_enabled)
     SessionPluginManager.is_plugin_enabled_for_session = staticmethod(plugin_enabled)
 
-    async def submit(*, reply_to_source=False):
-        receipt = await plugin.whale_handoff_to_chat(FakeEvent(), "200", INTENT, reply_to_source=reply_to_source)
+    async def submit(*, handoff_strategy=""):
+        receipt = await plugin.whale_handoff_to_chat(
+            FakeEvent(), "200", INTENT, handoff_strategy=handoff_strategy,
+        )
         await asyncio.wait_for(asyncio.gather(*tuple(plugin._handoff_tasks)), 5)
         return receipt
 
@@ -386,7 +388,7 @@ async def main():
     context.provider.answer = True
     for decision in ("skip", "send"):
         context.provider.decision = decision
-        assert "已交接" in await submit(reply_to_source=True)
+        assert "已交接" in await submit(handoff_strategy="deferred")
         source = await StarTools.create_message(
             type="FriendMessage", self_id="10000", session_id="123",
             sender=MessageMember(user_id="123"),
