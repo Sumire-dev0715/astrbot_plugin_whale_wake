@@ -879,11 +879,11 @@ def test_thread_history_block_is_empty_without_messages():
 
 def test_review_guidance_asks_for_a_thread_reply_only_for_the_thread_channel():
     waiting = prompts.review_guidance(channel="thread")
-    assert "对方在等你回" in waiting
+    assert "reply 会立即唤醒对方" in waiting
     assert "reply" in waiting
     assert "300 字" in waiting
     assert "thread_id" not in waiting
-    assert "对方在等你回" not in prompts.review_guidance()
+    assert "reply 会立即唤醒对方" not in prompts.review_guidance()
 
 
 def test_review_request_exposes_the_thread_channel_and_history():
