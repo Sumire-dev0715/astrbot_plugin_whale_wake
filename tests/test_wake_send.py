@@ -634,14 +634,14 @@ def test_now_runs_and_can_send_without_toggling_sleep(tmp_path, review_calls):
     assert star_tools.committed_events == []
 
 
-def test_later_survives_restart_and_only_reaches_next_real_target_request(tmp_path, review_calls):
+def test_feedback_survives_restart_and_only_reaches_next_real_target_request(tmp_path, review_calls):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "123")
     _chat(manager, "200")
     plugin.store.bump_send_streak(PLATFORM, _umo("200"))
     plugin.store.bump_send_streak(PLATFORM, _umo("200"))
     intent = "仅供目标参考的来意"
-    assert "真实消息" in run(_handoff_and_drain(plugin, _event(), "200", intent, mode="later"))
+    assert plugin.store.queue_feedback(PLATFORM, _umo("123"), _umo("200"), intent)
     plugin = make_plugin(tmp_path, context=context)
 
     async def scenario():
@@ -667,7 +667,6 @@ def test_later_survives_restart_and_only_reaches_next_real_target_request(tmp_pa
         assert "目标人格" in req.system_prompt and intent not in req.system_prompt
         assert not _notes(await _target_request(plugin, target, gate=False))
         assert not _notes(await _target_request(plugin, _event("200")))
-        assert "已交接" in await plugin.whale_handoff_to_chat(target, "123", "新的来意", mode="later")
         await plugin.settle_deferred_handoffs(
             target, None, SimpleNamespace(role="assistant", completion_text="处理完了"),
         )
@@ -679,35 +678,22 @@ def test_later_survives_restart_and_only_reaches_next_real_target_request(tmp_pa
     assert context.sent_messages == []
 
 
-@pytest.mark.parametrize("handoff_strategy", ["", "deferred"])
-def test_now_skip_records_reason_and_feedback_requires_opt_in(tmp_path, monkeypatch, handoff_strategy):
+def test_now_skip_records_reason_and_feedback_reaches_the_source(tmp_path, monkeypatch):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
     feedback = "只有来源可以参考的反馈"
-    wants_feedback = handoff_strategy == "deferred"
 
-    async def review(context, handoff, self_id, *, reply_id="", callback=None):
-        assert bool(reply_id) is wants_feedback
-        assert (callback is not None) is wants_feedback
-        if callback:
-            event = _event("200")
-            event.set_extra(handoffs.EVENT_EXTRA, True)
-            event.set_extra(handoffs.REPLY_IDS, {reply_id})
-            assert "反馈已留" in await callback(event, reply_id, feedback)
-            assert "没有可用" in await callback(event, reply_id, feedback)
-        return handoffs.Decision("", "已经聊过"), "aiocqhttp"
+    async def review(context, handoff, self_id):
+        return handoffs.Decision("", "已经聊过", feedback), "aiocqhttp"
 
     monkeypatch.setattr(handoffs, "review", review)
-    assert "已交接" in run(_handoff_and_drain(
-        plugin, _event(), "200", "来意", handoff_strategy=handoff_strategy,
-    ))
+    assert "已交接" in run(_handoff_and_drain(plugin, _event(), "200", "来意"))
     record = plugin.store.query_actions()[0]
     assert (record.action, record.reason) == ("handoff_skipped", "已经聊过")
+    # 反馈只进来源收件箱，目标自己的真实消息读不到。
     assert not _notes(run(_target_request(plugin, _event("200"))))
     notes = _notes(run(_target_request(plugin, _event())))
-    assert bool(notes) is wants_feedback
-    if notes:
-        assert feedback in notes[0]["text"]
+    assert notes and feedback in notes[0]["text"]
     assert context.sent_messages == []
     assert plugin.wake_runtime.proactive_streak(PLATFORM, _umo("200")) == 0
 
@@ -716,23 +702,10 @@ def test_now_skip_records_reason_and_feedback_requires_opt_in(tmp_path, monkeypa
 def test_block_purges_pending_handoff_even_after_unblock(tmp_path, blocked_id):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
-    assert "已交接" in run(_handoff_and_drain(plugin, _event(), "200", "来意", mode="later"))
+    assert plugin.store.queue_feedback(PLATFORM, _umo("123"), _umo("200"), "来意")
     plugin.store.add_block(PLATFORM, blocked_id)
     plugin.store.remove_block(PLATFORM, blocked_id)
     assert not _notes(run(_target_request(plugin, _event("200"))))
-
-
-def test_later_queue_limits_expiration_and_options(tmp_path):
-    plugin, manager, _ = _plugin(tmp_path)
-    _chat(manager, "200")
-    assert "mode" in run(_handoff_and_drain(plugin, _event(), "200", "来意", mode="soon"))
-    for index in range(3):
-        assert "已交接" in run(_handoff_and_drain(plugin, _event(), "200", f"来意{index}", mode="later"))
-    assert "已满" in run(_handoff_and_drain(plugin, _event(), "200", "满了", mode="later"))
-    with sqlite3.connect(plugin.store.path) as conn:
-        conn.execute("UPDATE deferred_handoffs SET expires_at = 0")
-    assert not _notes(run(_target_request(plugin, _event("200"))))
-    assert "已交接" in run(_handoff_and_drain(plugin, _event(), "200", "过期后可入队", mode="later"))
 
 
 @pytest.mark.parametrize(
@@ -742,10 +715,14 @@ def test_later_queue_limits_expiration_and_options(tmp_path):
          handoffs.Decision("你好", "问候")),
         ('{"decision":"skip","message":"","reason":"已聊过"}', {},
          handoffs.Decision("", "已聊过")),
+        ('{"decision":"skip","message":"","reason":"已聊过","reply":"可以记住"}', {},
+         handoffs.Decision("", "已聊过", "可以记住")),
+        ('{"decision":"send","message":"你好","reason":"问候","reply":"反馈"}', {},
+         handoffs.Decision("你好", "问候", "反馈")),
         ('{"decision":"skip","message":"不能发","reason":"已聊过"}', {}, None),
         ('{"decision":"send","message":" ","reason":"问候"}', {}, None),
         ('{"decision":"send","message":["不能发"],"reason":"问候"}', {}, None),
-        ('{"decision":"send","message":"你好"}', {}, None),
+        ('{"decision":"send","message":"你好"}', {}, handoffs.Decision("你好", "")),
         ('{"decision":"send","message":"你好","reason":"","extra":true}', {}, None),
         ('{"decision":"send","message":"你好","reason":"问候","message":"另一个"}', {}, None),
         ('```json\n{"decision":"send","message":"你好","reason":"问候"}\n```', {}, None),
@@ -755,6 +732,8 @@ def test_later_queue_limits_expiration_and_options(tmp_path):
         ('{"decision":"send","message":"你好","reason":"问候"}',
          {"result_chain": SimpleNamespace(chain=[object()])}, None),
         ('{"decision":"skip","message":"","reason":"已聊过","feedback":"可以记住"}', {}, None),
+        ('{"decision":"skip","message":"","reason":"已聊过","reply":"%s"}' % ("字" * 301), {}, None),
+        ('{"decision":"skip","message":"","reason":"已聊过","reply":["反馈"]}', {}, None),
     ],
 )
 def test_review_accepts_only_explicit_plain_text_decisions(raw, attrs, expected):
@@ -796,8 +775,10 @@ def test_central_handoff_policy_denies_evaluation_and_each_segment(tmp_path, mon
     assert plugin.store.get_send_streak(PLATFORM, _umo("200")) == 1
 
 
-@pytest.mark.parametrize("mode", ["now", "later"])
-def test_terminate_closes_admission_before_pending_target_resolution(tmp_path, monkeypatch, review_calls, mode):
+@pytest.mark.parametrize("wait_for_reply", [False, True])
+def test_terminate_closes_admission_before_pending_target_resolution(
+    tmp_path, monkeypatch, review_calls, wait_for_reply,
+):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
     original_lookup = plugin._resolve_send_target
@@ -812,16 +793,21 @@ def test_terminate_closes_admission_before_pending_target_resolution(tmp_path, m
             return await original_lookup(*args)
 
         monkeypatch.setattr(plugin, "_resolve_send_target", lookup)
-        pending = asyncio.create_task(plugin.whale_handoff_to_chat(_event(), "200", "测试", mode=mode))
+        pending = asyncio.create_task(plugin.whale_handoff_to_chat(
+            _event(), "200", "测试", wait_for_reply=wait_for_reply,
+        ))
         await resolving.wait()
         await plugin.terminate()
-        assert "不能接收" in await plugin.whale_handoff_to_chat(_event(), "200", "测试", mode=mode)
+        assert "不能接收" in await plugin.whale_handoff_to_chat(
+            _event(), "200", "测试", wait_for_reply=wait_for_reply,
+        )
         resume.set()
         assert "不能接收" in await pending
 
     run(scenario())
     assert plugin._handoff_tasks == set()
     assert plugin.store.claim_handoffs(PLATFORM, _umo("200")) == ("", [])
+    assert plugin.store.count_thread_messages() == 0
     assert plugin.store.query_actions() == []
     assert context.sent_messages == []
     assert review_calls == []
@@ -866,7 +852,7 @@ def test_third_party_runner_parks_deferred_notes_until_local_runner_returns(tmp_
     config = {"agent_runner": {"runner_type": "dify"}}
     plugin, manager, _ = _plugin(tmp_path, configs={target: config})
     _chat(manager, "200")
-    run(_handoff_and_drain(plugin, _event(), "200", "以后再读", mode="later"))
+    assert plugin.store.queue_feedback(PLATFORM, _umo("123"), target, "以后再读")
 
     async def scenario():
         parked = _event("200")
@@ -887,7 +873,7 @@ def test_third_party_runner_parks_deferred_notes_until_local_runner_returns(tmp_
 def test_deferred_claim_retries_unprocessed_turns_and_acknowledges_skip(tmp_path, outcome):
     plugin, manager, _ = _plugin(tmp_path)
     _chat(manager, "200")
-    run(_handoff_and_drain(plugin, _event(), "200", "待处理来意", mode="later"))
+    assert plugin.store.queue_feedback(PLATFORM, _umo("123"), _umo("200"), "待处理来意")
 
     async def first_turn():
         target = _event("200")
@@ -918,58 +904,28 @@ def test_deferred_claim_retries_unprocessed_turns_and_acknowledges_skip(tmp_path
     run(scenario())
 
 
-def test_later_reply_binds_both_endpoints_and_survives_restart(tmp_path, monkeypatch):
+def test_feedback_inbox_binds_endpoints_and_survives_restart(tmp_path):
     plugin, manager, context = _plugin(tmp_path)
     _chat(manager, "200")
-    assert "已交接" in run(_handoff_and_drain(
-        plugin, _event(), "200", "来意", mode="later", handoff_strategy="deferred",
-    ))
+    assert plugin.store.queue_feedback(PLATFORM, _umo("123"), _umo("200"), "反馈")
     plugin = make_plugin(tmp_path, context=context)
-    plugin._silent_output = object()
-    tools = astrbot_stub.ToolSet(tools=[
-        SimpleNamespace(name=handoffs.TOOL_NAME, handler=plugin.whale_handoff_to_chat),
-        *(SimpleNamespace(name=name) for name in ("whale_skip_reply", "send_message_to_user", "memory_write")),
-    ])
-    disabled = set()
-
-    async def session_allows_model(umo):
-        return umo not in disabled
-
-    monkeypatch.setattr(handoffs, "session_allows_model", session_allows_model)
 
     async def scenario():
-        event = _event("200")
-        req = await _target_request(plugin, event, tools=tools)
-        assert [tool.name for tool in req.func_tool.tools] == [handoffs.TOOL_NAME, "whale_skip_reply", "memory_write"]
-        [reply_id] = event.get_extra(handoffs.REPLY_IDS)
+        target_event = _event("200")
+        req = await _target_request(plugin, target_event)
         [part] = _notes(req)
-        assert reply_id in part["text"] and _umo("123") not in part["text"]
-
-        async def reply(sender, intent="反馈", **kwargs):
-            return await plugin.whale_handoff_to_chat(sender, intent=intent, reply_to_handoff=reply_id, **kwargs)
-
-        for wrong in (_event("300"), FakeEvent(platform_id="Bot-B", sender_id="200")):
-            wrong.set_extra(handoffs.REPLY_IDS, {reply_id})
-            assert "没有可用" in await reply(wrong)
-        assert "没有可用" in await reply(_event("200"))
-        assert "仅填写" in await reply(event, target="300")
-        assert "300 字" in await reply(event, intent="字" * 301)
-        for endpoint in (_umo("123"), _umo("200")):
-            disabled.add(endpoint)
-            assert "没有可用" in await reply(event)
-            disabled.clear()
-        assert not _notes(await _target_request(plugin, _event()))
-        assert "反馈已留" in await req.func_tool.get_tool(handoffs.TOOL_NAME).handler(event, reply_to_handoff=reply_id, intent="反馈")
-        assert "没有可用" in await reply(event)
-        assert "没和这个人私聊过" in await plugin.whale_handoff_to_chat(event, "300", "转交")
-        source = _event()
-        source_req = await _target_request(plugin, source, tools=tools)
-        [feedback] = _notes(source_req)
-        assert feedback["_no_save"] and '"handoff_feedback": "反馈"' in feedback["text"]
-        assert "reply_to_handoff" not in feedback["text"]
-        assert [tool.name for tool in source_req.func_tool.tools] == [handoffs.TOOL_NAME, "whale_skip_reply", "memory_write"]
-        await plugin.settle_deferred_handoffs(source, None, SimpleNamespace(role="assistant", completion_text="收到"))
-        assert not _notes(await _target_request(plugin, _event()))
+        assert part["_no_save"] is True
+        assert '"handoff_feedback": "反馈"' in part["text"]
+        assert _umo("123") not in part["text"]
+        # 只投给收件人 200：其他人的真实消息读不到。
+        assert not _notes(await _target_request(plugin, _event("300")))
+        assert not _notes(await _target_request(
+            plugin, FakeEvent(platform_id="Bot-B", sender_id="200"),
+        ))
+        await plugin.settle_deferred_handoffs(
+            target_event, None, SimpleNamespace(role="assistant", completion_text="收到"),
+        )
+        assert not _notes(await _target_request(plugin, _event("200")))
 
     run(scenario())
     assert context.sent_messages == []

@@ -803,6 +803,18 @@ class StateStore:
                 conn.execute("DELETE FROM handoff_reply_requests WHERE id = ?", (request_id,))
             return False
 
+    def queue_feedback(
+        self, platform_id: str, source_umo: str, target_umo: str, note: str,
+    ) -> bool:
+        """把一条回传写进 target_umo 的待读收件箱，随目标下条真实消息读取。"""
+        with closing(self._connect()) as conn, conn:
+            now = time.time()
+            self._prune_handoffs(conn, now)
+            return self._insert_deferred(
+                conn, platform_id, source_umo, target_umo, note,
+                now + DEFERRED_TTL_SECONDS, is_feedback=True,
+            )
+
     def open_handoff_reply(self, platform_id: str, source_umo: str, target_umo: str) -> str:
         with closing(self._connect()) as conn, conn:
             now = time.time()

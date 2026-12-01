@@ -7,7 +7,6 @@ import json
 from contextlib import aclosing
 from dataclasses import dataclass
 
-from astrbot.api import FunctionTool, ToolSet
 from astrbot.api.message_components import Plain
 from astrbot.api.platform import MessageMember, MessageType
 from astrbot.api.star import StarTools
@@ -22,7 +21,6 @@ REAL_TURN = "whale_wake_handoff_real_turn"
 DEFERRED_SEEN = "whale_wake_handoff_deferred_seen"
 DEFERRED_CLAIM = "whale_wake_handoff_deferred_claim"
 DEFERRED_SKIP = "whale_wake_handoff_deferred_skip"
-REPLY_IDS = "whale_wake_handoff_reply_ids"
 TOOL_NAME = "whale_handoff_to_chat"
 MEMORY_READY = "whale_wake_handoff_memory_ready"
 MEMORY_PLUGIN = "astrbot_plugin_memory_pod"
@@ -30,6 +28,10 @@ LEGACY_MEMORY_PLUGIN = "astrbot_plugin_memory_beyond"
 HANDOFF_STRATEGY_DEFERRED = "deferred"
 HANDOFF_STRATEGY_IMMEDIATE = "immediate"
 HANDOFF_STRATEGIES = (HANDOFF_STRATEGY_DEFERRED, HANDOFF_STRATEGY_IMMEDIATE)
+# 回顾回合的回传通道；由 prepare_review_request 一次选定，调用方只认这一个值。
+REVIEW_CHANNEL_NONE = "none"
+REVIEW_CHANNEL_FEEDBACK = "feedback"
+REVIEW_CHANNEL_THREAD = "thread"
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,62 +82,11 @@ def thread_wake_text(handoff: Handoff, reply: str, turn: int | None = None) -> s
 class Decision:
     message: str
     reason: str
-
-
-def reply_tool(callback) -> FunctionTool:
-    """Expose only the callback operation of the registered handoff function."""
-    return FunctionTool(
-        name=TOOL_NAME,
-        description="可选：把可分享的简短反馈留给来源下次真实回合，不对用户发送。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "reply_to_handoff": {"type": "string", "description": "资料中的回执 ID"},
-                "intent": {"type": "string", "description": "仅来源可知的反馈，最多 300 字"},
-            },
-            "required": ["reply_to_handoff", "intent"],
-            "additionalProperties": False,
-        },
-        handler=callback,
-    )
-
-
-def thread_reply_tool(callback) -> FunctionTool:
-    """Expose only the thread-reply operation during an immediate-strategy review."""
-    return FunctionTool(
-        name=TOOL_NAME,
-        description="可选：把回传写进当前递话线程，并触发来源的下一轮。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "thread_id": {"type": "string", "description": "当前递话线程 ID"},
-                "intent": {"type": "string", "description": "给来源的回传，最多 300 字"},
-            },
-            "required": ["intent"],
-            "additionalProperties": False,
-        },
-        handler=callback,
-    )
-
-
-def is_reply_call(name, arguments) -> bool:
-    if name != TOOL_NAME:
-        return False
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments)
-        except (ValueError, RecursionError):
-            return False
-    return isinstance(arguments, dict) and bool(arguments.get("reply_to_handoff"))
+    reply: str = ""
 
 
 def _field(value, name):
     return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
-
-
-def discard_reply_tool_history(run_context, begin) -> None:
-    """Keep ordinary tool exchanges and remove only private handoff callbacks."""
-    discard_tool_history(run_context, begin, is_reply_call)
 
 
 def discard_tool_history(run_context, begin, should_discard) -> None:
@@ -178,7 +129,11 @@ def _unique_fields(pairs):
 
 
 def accepted_decision(response) -> Decision | None:
-    """Accept only an explicit plain-text decision with bounded fields."""
+    """Accept only an explicit plain-text decision with bounded fields.
+
+    字段：``decision``（send/skip，可与 message 二选一为空串）、``message``
+    （给当前用户，可空）、``reply``（给来源，可空）、``reason``（可空）。
+    """
     if getattr(response, "role", None) != "assistant" or getattr(response, "tools_call_name", None):
         return None
     chain = getattr(response, "result_chain", None)
@@ -193,18 +148,28 @@ def accepted_decision(response) -> Decision | None:
         fields = json.loads(raw, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(fields, dict) or set(fields) != {"decision", "message", "reason"}:
+    if not isinstance(fields, dict) or not set(fields) <= {
+        "decision", "message", "reply", "reason",
+    }:
         return None
-    message, reason = fields["message"], fields["reason"]
-    if not isinstance(message, str) or not isinstance(reason, str):
+    choice = fields.get("decision", "")
+    message = fields.get("message", "")
+    reply = fields.get("reply", "")
+    reason = fields.get("reason", "")
+    if not all(isinstance(value, str) for value in (choice, message, reply, reason)):
         return None
-    message, reason = message.strip(), reason.strip()
-    if not reason or len(reason) > 200 or len(message) > MAX_REPLY_CHARS:
+    choice, message, reply, reason = (
+        choice.strip(), message.strip(), reply.strip(), reason.strip(),
+    )
+    if choice not in ("", "send", "skip"):
         return None
-    choice = fields["decision"]
-    if (choice == "send" and message) or (choice == "skip" and not message):
-        return Decision(message, reason)
-    return None
+    if not choice and not message:
+        return None
+    if len(reason) > 200 or len(message) > MAX_REPLY_CHARS or len(reply) > MAX_FEEDBACK_CHARS:
+        return None
+    if (choice == "send" and not message) or (choice == "skip" and message):
+        return None
+    return Decision(message, reason, reply)
 
 
 def allowed_by_config(config, target_umo: str) -> bool:
@@ -235,37 +200,31 @@ def cancellation_requested() -> bool:
 
 
 def prepare_review_request(
-    req, handoff: Handoff, *, reply_id: str = "", callback=None, thread_history: str = "",
-) -> tuple[bool, bool]:
-    """把评估 payload、回传工具和线程历史放进请求。
+    req, handoff: Handoff, *, thread_history: str = "",
+) -> str:
+    """把评估 payload 和线程历史放进请求，返回回顾通道。
 
-    返回 ``(allow_feedback, allow_thread_reply)``，供调用方决定提示文案。
-    回执通道与线程回传通道互斥；没有回调时不暴露任何工具。
+    通道三选一：``none`` 纯递话；``feedback`` 允许在决策 JSON 的 reply 里
+    留反馈；``thread`` 线程回传（immediate）。回传已改为决策 JSON 的一部分，
+    不再安装回传工具。
     """
     payload = {"handoff_intent": handoff.intent}
-    allow_feedback = bool(reply_id and callback is not None)
-    allow_thread_reply = bool(
-        handoff.handoff_strategy == HANDOFF_STRATEGY_IMMEDIATE
-        and handoff.thread_id
-        and callback is not None
-    )
-    if allow_feedback:
-        payload["reply_to_handoff"] = reply_id
-        req.func_tool = ToolSet(tools=[reply_tool(callback)])
-    elif allow_thread_reply:
-        payload["thread_id"] = handoff.thread_id
-        req.func_tool = ToolSet(tools=[thread_reply_tool(callback)])
+    if handoff.handoff_strategy == HANDOFF_STRATEGY_IMMEDIATE and handoff.thread_id:
+        channel = REVIEW_CHANNEL_THREAD
+    elif handoff.handoff_strategy == HANDOFF_STRATEGY_DEFERRED:
+        channel = REVIEW_CHANNEL_FEEDBACK
+    else:
+        channel = REVIEW_CHANNEL_NONE
     req.prompt = json.dumps(payload, ensure_ascii=False)
     if thread_history:
         parts = list(getattr(req, "extra_user_content_parts", None) or [])
         parts.append({"type": "text", "text": thread_history, "_no_save": True})
         req.extra_user_content_parts = parts
-    return allow_feedback, allow_thread_reply
+    return channel
 
 
 async def review(
-    context, handoff: Handoff, self_id: str, *, reply_id: str = "", callback=None,
-    thread_history: str = "",
+    context, handoff: Handoff, self_id: str, *, thread_history: str = "",
 ) -> tuple[Decision | None, str]:
     # These framework services are isolated here so a runtime API change cannot
     # affect ordinary chat, scheduled wake-ups, or plugin loading.
@@ -369,16 +328,10 @@ async def review(
             if stopped or (memory_expected and not event.get_extra(MEMORY_READY)):
                 return None, ""
             req.func_tool = None
-            allow_feedback, allow_thread_reply = prepare_review_request(
-                req, handoff, reply_id=reply_id, callback=callback,
-                thread_history=thread_history,
+            channel = prepare_review_request(
+                req, handoff, thread_history=thread_history,
             )
-            if allow_feedback:
-                event.set_extra(REPLY_IDS, frozenset({reply_id}))
-            guidance = prompts.review_guidance(
-                allow_feedback=allow_feedback,
-                handoff_strategy=handoff.handoff_strategy,
-            )
+            guidance = prompts.review_guidance(channel=channel)
             req.system_prompt = f"{req.system_prompt}\n\n{guidance}"
             await built.reset_coro
         finally:
@@ -394,12 +347,6 @@ async def review(
         async with aclosing(runner.step()) as steps:
             async for _ in steps:
                 pass
-        if req.func_tool is not None and not runner.done() and not runner.was_aborted():
-            # Resolve send/skip on a separate, tool-free step after the optional callback.
-            req.func_tool = None
-            async with aclosing(runner.step()) as steps:
-                async for _ in steps:
-                    pass
         if not runner.done() or runner.was_aborted():
             return None, ""
         decision = accepted_decision(runner.get_final_llm_resp())

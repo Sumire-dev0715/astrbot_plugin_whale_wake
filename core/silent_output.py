@@ -6,7 +6,7 @@ from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 
-from . import handoff, skip
+from . import skip
 
 ENABLED = "_whale_buffer_output"
 ON_REPLY_SENT = "_whale_on_reply_sent"
@@ -36,47 +36,6 @@ def _discard_turn(event) -> bool:
     return bool(event.get_extra(skip.SKIP_FLAG) or event.get_extra(skip.SUPPRESSED))
 
 
-@contextmanager
-def _hide_feedback_steps(runner, event):
-    if not event.get_extra(handoff.REPLY_IDS):
-        yield
-        return
-
-    original = vars(runner).get("step")
-    step = runner.step
-
-    async def private_step():
-        # The runner yields draft text before announcing the step's tool calls.
-        responses = []
-        private_ids = set()
-        async with aclosing(step()) as output:
-            async for response in output:
-                data = response.data or {}
-                chain = data.get("chain")
-                parts = getattr(chain, "chain", None)
-                fields = getattr(parts[0], "data", None) if parts else None
-                if isinstance(fields, dict):
-                    if response.type == "tool_call" and handoff.is_reply_call(fields.get("name"), fields.get("args")):
-                        private_ids.add(fields.get("id"))
-                        continue
-                    if response.type == "tool_call_result" and fields.get("id") in private_ids:
-                        continue
-                responses.append(response)
-        for response in responses:
-            if private_ids and response.type in ("llm_result", "streaming_delta"):
-                continue
-            yield response
-
-    runner.step = private_step
-    try:
-        yield
-    finally:
-        if original is None:
-            del runner.step
-        else:
-            runner.step = original
-
-
 def _buffer_runner(run_agent):
     @wraps(run_agent)
     async def buffered(runner, *args, **kwargs):
@@ -93,7 +52,7 @@ def _buffer_runner(run_agent):
             async def queue_send(chain):
                 deliveries.append(Delivery(chain, direct=True))
 
-            with _override_send(event, queue_send), _hide_feedback_steps(runner, event):
+            with _override_send(event, queue_send):
                 async for chain in output:
                     deliveries.append(Delivery(chain, event.get_result()))
 

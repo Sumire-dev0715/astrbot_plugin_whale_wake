@@ -721,29 +721,16 @@ class WhaleWakePlugin(Star):
         if task := asyncio.current_task():
             # A later request hook can stop the pipeline before on_agent_done.
             task.add_done_callback(lambda _: self._finish_deferred_claim(event, token, processed=False))
-        tool_set = getattr(req, "func_tool", None)
-        # The output guard is necessary even on adapters which always show tool calls.
-        reply_ids = frozenset()
-        if (
-            getattr(self, "_silent_output", None) is not None
-            and tool_set is not None
-            and tool_set.get_tool(handoffs.TOOL_NAME) is not None
-        ):
-            reply_ids = frozenset(note.reply_to_handoff for note in notes if note.reply_to_handoff)
-        if reply_ids:
-            event.set_extra(handoffs.REPLY_IDS, reply_ids)
-        payload = []
-        for note in notes:
-            item = {"handoff_feedback" if note.is_feedback else "handoff_intent": note.note}
-            if note.reply_to_handoff in reply_ids:
-                item["reply_to_handoff"] = note.reply_to_handoff
-            payload.append(item)
+        payload = [
+            {"handoff_feedback" if note.is_feedback else "handoff_intent": note.note}
+            for note in notes
+        ]
         self._attach_temp_part(
             req,
             f"{prompts.DEFERRED_MARKER}\n{json.dumps(payload, ensure_ascii=False)}",
             prompts.DEFERRED_MARKER,
         )
-        guidance = prompts.deferred_guidance(allow_feedback=bool(reply_ids))
+        guidance = prompts.deferred_guidance()
         req.system_prompt = f"{req.system_prompt or ''}\n\n{guidance}"
 
     @filter.on_agent_done(priority=sys.maxsize)
@@ -752,9 +739,6 @@ class WhaleWakePlugin(Star):
         token = event.get_extra(handoffs.DEFERRED_CLAIM)
         if not token or event.get_extra(handoffs.REAL_TURN) != id(event):
             return
-        if event.get_extra(handoffs.REPLY_IDS):
-            handoffs.discard_reply_tool_history(run_context, event.get_extra(skip_runtime.SKIP_BEGIN))
-            event.set_extra("_llm_reasoning_content", None)
         processed = (
             not event.is_stopped()
             and not handoffs.cancellation_requested()
@@ -1089,8 +1073,7 @@ class WhaleWakePlugin(Star):
     @filter.llm_tool(name="whale_handoff_to_chat")
     async def whale_handoff_to_chat(
         self, event: AstrMessageEvent, target: str = "", intent: str = "", reason: str = "",
-        mode: str = "now", reply_to_handoff: str = "",
-        handoff_strategy: str = "", thread_id: str = "",
+        wait_for_reply: bool = False,
     ) -> str:
         """交接来意，目标决定是否开口。
 
@@ -1098,40 +1081,16 @@ class WhaleWakePlugin(Star):
             target(string): 私聊对象 QQ 号，只能用 ASCII 数字 0–9
             intent(string): 可分享的来意，勿附隐私或成稿
             reason(string): 可选原因，不附正文
-            mode(string): now 立即评估（默认）；later 等下条真实消息
-            reply_to_handoff(string): 回执 ID，仅填此项
-            handoff_strategy(string): 留空纯递话；deferred 留回执；immediate 线程回传，仅 now
-            thread_id(string): 续传时的线程 ID
+            wait_for_reply(bool): 是否开启线程回传（需要 thread_id 续线程，或由插件新建）。False 时纯递话或允许反馈留言（由反馈参数决定）。
         """
         if not self._is_private_user_event(event):
             return OUT_OF_SCOPE
         if self._handoff_closed or event.is_stopped() or handoffs.cancellation_requested():
             return "暂时不能接收交接。"
-        if not isinstance(thread_id, str):
-            return "thread_id 填字符串。"
-        thread_id = thread_id.strip()
-        if reply_to_handoff != "":
-            if (
-                target or reason or mode != "now" or thread_id
-                or handoff_strategy not in ("", handoffs.HANDOFF_STRATEGY_DEFERRED)
-            ):
-                return "回执仅填写 reply_to_handoff 与 intent。"
-            return await self._answer_handoff(event, reply_to_handoff, intent)
         if event.get_extra(handoffs.EVENT_EXTRA):
             return "处理交接的回合不能再发起交接。"
-        if (
-            mode not in ("now", "later")
-            or not isinstance(handoff_strategy, str)
-            or handoff_strategy not in ("", *handoffs.HANDOFF_STRATEGIES)
-        ):
-            return (
-                "mode 只能填 now 或 later；handoff_strategy 只能填 deferred 或 "
-                "immediate，留空表示纯递话。"
-            )
-        if handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE and mode == "later":
-            return "handoff_strategy=immediate 只支持 mode=now。"
-        if thread_id and handoff_strategy != handoffs.HANDOFF_STRATEGY_IMMEDIATE:
-            return "只有 handoff_strategy=immediate 的递话可以带 thread_id。"
+        if not isinstance(wait_for_reply, bool):
+            return "wait_for_reply 填 true 或 false。"
         intent = intent.strip() if isinstance(intent, str) else ""
         if not intent or len(intent) > handoffs.MAX_NOTE_CHARS:
             return f"请填写 1 到 {handoffs.MAX_NOTE_CHARS} 字的可分享来意。"
@@ -1148,67 +1107,60 @@ class WhaleWakePlugin(Star):
         target_umo = f"{platform_id}:FriendMessage:{sender_id}"
         if target_umo == source_umo:
             return "这是当前私聊，可以直接在这轮开口。"
-        request_receipt = handoff_strategy == handoffs.HANDOFF_STRATEGY_DEFERRED
-        turn = 0
-        if handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
-            prepared = self._thread_round(platform_id, source_umo, target_umo, thread_id)
-            if isinstance(prepared, str):
-                return prepared
-            thread_id, turn = prepared
+        thread_id, turn = "", 0
+        if wait_for_reply:
+            inherited = event.get_extra(THREAD_WAKE_EXTRA)
+            if isinstance(inherited, str) and inherited:
+                try:
+                    participants = self._thread_participants(
+                        self.store.read_thread_messages(inherited, platform_id=platform_id)
+                    )
+                except Exception:  # noqa: BLE001 - 读不出时交给 _thread_round 统一回执
+                    participants = None
+                # 线程唤醒里继续原线程；换了目标就当新递话，不把旧线程 ID 带过去。
+                if participants is None or participants == {source_umo, target_umo}:
+                    prepared = self._thread_round(
+                        platform_id, source_umo, target_umo, inherited
+                    )
+                    if isinstance(prepared, str):
+                        return prepared
+                    thread_id, turn = prepared
+            if not thread_id:
+                prepared = self._thread_round(platform_id, source_umo, target_umo, "")
+                if isinstance(prepared, str):
+                    return prepared
+                thread_id, turn = prepared
         handoff = handoffs.Handoff(
             platform_id, source_umo, target_umo, sender_id, peer_name, intent,
             handoff_strategy=(
-                handoff_strategy or handoffs.HANDOFF_STRATEGY_DEFERRED
+                handoffs.HANDOFF_STRATEGY_IMMEDIATE if wait_for_reply
+                else handoffs.HANDOFF_STRATEGY_DEFERRED
             ),
             thread_id=thread_id, turn=turn,
         )
         if self._handoff_blocked(handoff):
             return "目标私聊暂时不能接收交接。"
-        if mode == "later":
+        if self.wake_runtime.proactive_streak(platform_id, target_umo) >= MAX_UNANSWERED_SENDS:
+            return f"对方还没回复，主动联系已达 {MAX_UNANSWERED_SENDS} 次上限。"
+        if wait_for_reply:
             try:
-                if not self.store.queue_handoff(
-                    platform_id, source_umo, target_umo, intent,
-                    reply_to_source=request_receipt,
-                ):
-                    return "待交接队列已满。"
-            except Exception:  # noqa: BLE001 - queue errors stay local
-                logger.warning(LOG_PREFIX + "写入待交接资料失败")
-                return "暂时不能保存待交接资料。"
-        else:
-            if self.wake_runtime.proactive_streak(platform_id, target_umo) >= MAX_UNANSWERED_SENDS:
-                return f"对方还没回复，主动联系已达 {MAX_UNANSWERED_SENDS} 次上限。"
-            if handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
-                try:
-                    self.store.write_thread_message(
-                        thread_id, platform_id, source_umo, target_umo, turn, intent,
-                    )
-                except Exception:  # noqa: BLE001 - 线程写不进去就整条不发起
-                    logger.warning(LOG_PREFIX + "写入递话线程失败")
-                    return "暂时不能保存递话线程。"
-            reply_id = ""
-            if request_receipt:
-                try:
-                    reply_id = self.store.open_handoff_reply(platform_id, source_umo, target_umo)
-                except Exception:  # noqa: BLE001 - queue errors stay local
-                    logger.warning(LOG_PREFIX + "保存交接回执权限失败")
-                    return "暂时不能保存交接回执。"
-                if not reply_id:
-                    return "待交接回执已满。"
-            self.wake_runtime.reserve_proactive(platform_id, target_umo, token=handoff)
-            task = asyncio.create_task(self._review_handoff(handoff, reply_id), context=TaskContext())
-            self._handoff_tasks.add(task)
-            task.add_done_callback(self._handoff_tasks.discard)
-            task.add_done_callback(lambda _: self.wake_runtime.release_proactive(
-                platform_id, target_umo, token=handoff
-            ))
-            if reply_id:
-                task.add_done_callback(lambda _: self._close_handoff_reply(reply_id))
+                self.store.write_thread_message(
+                    thread_id, platform_id, source_umo, target_umo, turn, intent,
+                )
+            except Exception:  # noqa: BLE001 - 线程写不进去就整条不发起
+                logger.warning(LOG_PREFIX + "写入递话线程失败")
+                return "暂时不能保存递话线程。"
+        self.wake_runtime.reserve_proactive(platform_id, target_umo, token=handoff)
+        task = asyncio.create_task(self._review_handoff(handoff), context=TaskContext())
+        self._handoff_tasks.add(task)
+        task.add_done_callback(self._handoff_tasks.discard)
+        task.add_done_callback(lambda _: self.wake_runtime.release_proactive(
+            platform_id, target_umo, token=handoff
+        ))
         self._record(
             ACTION_HANDOFF_QUEUED, event, reason=reason, target=sender_id, peer_name=peer_name
         )
-        if mode == "later":
-            return "已交接排队，目标下次真实消息进入模型时才会看到资料。"
-        if handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
+        if wait_for_reply:
             # 下一轮是合成唤醒，可能因为睡着/拉黑/连发上限/投递失败被跳过；
             # 回执带线程 ID，之后还能用 whale_read_thread 把内容找回来。
             return (
@@ -1252,98 +1204,6 @@ class WhaleWakePlugin(Star):
         if count < limit:
             return ""
         return f"这条递话线程已经到轮次上限（{count}/{limit} 条）。"
-
-    async def _restricted_handoff_reply(
-        self, event: AstrMessageEvent, reply_to_handoff: str = "", intent: str = "",
-        thread_id: str = "",
-    ) -> str:
-        """Expose only the reply operation during detached evaluations."""
-        if thread_id:
-            return await self._answer_thread(event, thread_id, intent)
-        if not reply_to_handoff:
-            return "没有可用的交接回执。"
-        return await self.whale_handoff_to_chat(event, intent=intent, reply_to_handoff=reply_to_handoff)
-
-    async def _answer_thread(self, event: AstrMessageEvent, thread_id: str, intent: str) -> str:
-        """B 把回传写进线程；只有线程的目标会话能写，轮次上限一并检查。"""
-        unavailable = "没有可用的递话线程。"
-        thread_id = thread_id.strip() if isinstance(thread_id, str) else ""
-        intent = intent.strip() if isinstance(intent, str) else ""
-        if not thread_id:
-            return unavailable
-        if not intent or len(intent) > handoffs.MAX_FEEDBACK_CHARS:
-            return f"请填写 1 到 {handoffs.MAX_FEEDBACK_CHARS} 字的回传。"
-        platform_id = event.get_platform_id()
-        target_umo = event.unified_msg_origin
-        target_id = str(event.get_sender_id())
-        prefix = f"{platform_id}:FriendMessage:"
-        if target_umo != prefix + target_id:
-            return unavailable
-        try:
-            messages = self.store.read_thread_messages(thread_id, platform_id=platform_id)
-            participants = self._thread_participants(messages)
-            if len(participants) != 2 or target_umo not in participants:
-                return unavailable
-            source_umo = next(iter(participants - {target_umo}))
-            if (
-                source_umo == target_umo
-                or not source_umo.startswith(prefix)
-                or not target_umo.startswith(prefix)
-            ):
-                return unavailable
-            if rejected := self._thread_turn_limit(platform_id, thread_id):
-                return rejected
-            if (
-                self._handoff_closed or event.is_stopped() or handoffs.cancellation_requested()
-                or event.get_extra("agent_stop_requested") or event.get_extra(skip_runtime.SKIP_FLAG)
-                or not self._handoff_endpoint_allowed(platform_id, target_umo, target_id)
-                or not self._handoff_endpoint_allowed(
-                    platform_id, source_umo, source_umo.removeprefix(prefix)
-                )
-            ):
-                return unavailable
-            turn = max(message.turn for message in messages) + 1
-            # 回传折叠成一行，避免多行内容在 A 那边伪装成新的系统提醒。
-            intent = " ".join(intent.split())
-            self.store.write_thread_message(
-                thread_id, platform_id, target_umo, source_umo, turn, intent,
-            )
-            return "已回传到这条递话线程。"
-        except Exception:  # noqa: BLE001 - do not disclose endpoints or content in logs
-            logger.warning(LOG_PREFIX + "写入递话线程回传失败")
-        return unavailable
-
-    async def _answer_handoff(self, event: AstrMessageEvent, request_id: str, intent: str) -> str:
-        unavailable = "没有可用的交接回执。"
-        if not isinstance(request_id, str) or request_id not in event.get_extra(handoffs.REPLY_IDS, ()):
-            return unavailable
-        intent = intent.strip() if isinstance(intent, str) else ""
-        if not intent or len(intent) > handoffs.MAX_FEEDBACK_CHARS:
-            return f"请填写 1 到 {handoffs.MAX_FEEDBACK_CHARS} 字的可分享反馈。"
-        platform_id = event.get_platform_id()
-        target_umo = event.unified_msg_origin
-        target_id = str(event.get_sender_id())
-        prefix = f"{platform_id}:FriendMessage:"
-        if target_umo != prefix + target_id:
-            return unavailable
-        try:
-            source_umo = self.store.handoff_reply_source(request_id, platform_id, target_umo)
-            if not source_umo.startswith(prefix) or source_umo == target_umo:
-                return unavailable
-            if not await handoffs.session_allows_model(target_umo) or not await handoffs.session_allows_model(source_umo):
-                return unavailable
-            if (
-                self._handoff_closed or event.is_stopped() or handoffs.cancellation_requested()
-                or event.get_extra("agent_stop_requested") or event.get_extra(skip_runtime.SKIP_FLAG)
-                or not self._handoff_endpoint_allowed(platform_id, target_umo, target_id)
-                or not self._handoff_endpoint_allowed(platform_id, source_umo, source_umo[len(prefix):])
-            ):
-                return unavailable
-            if self.store.answer_handoff(request_id, platform_id, target_umo, source_umo, intent):
-                return "反馈已留给来源下次真实模型回合。"
-        except Exception:  # noqa: BLE001 - do not disclose endpoints or feedback in logs
-            logger.warning(LOG_PREFIX + "写入待交接反馈失败")
-        return unavailable
 
     @filter.llm_tool(name=THREAD_READ_TOOL)
     async def whale_read_thread(self, event: AstrMessageEvent, thread_id: str = "") -> str:
@@ -1402,34 +1262,20 @@ class WhaleWakePlugin(Star):
             and not self._handoff_blocked(handoff)
         )
 
-    async def _review_handoff(self, handoff: handoffs.Handoff, reply_id: str) -> None:
+    async def _review_handoff(self, handoff: handoffs.Handoff) -> None:
         platform_id, target_umo = handoff.platform_id, handoff.target_umo
         self.wake_runtime.sleep_requests.track(platform_id, target_umo)
         review_args: dict = {}
-        if reply_id or handoff.handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
-            async def reply(event, reply_to_handoff="", intent="", thread_id=""):
-                if thread_id and thread_id != handoff.thread_id:
-                    return "没有可用的递话线程。"
-                return await self._restricted_handoff_reply(
-                    event,
-                    reply_to_handoff=reply_to_handoff,
-                    intent=intent,
-                    thread_id=handoff.thread_id,
-                )
-
-            if reply_id:
-                review_args["reply_id"] = reply_id
-            review_args["callback"] = reply
-            if handoff.handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
-                review_args["thread_history"] = self._thread_history_for(handoff)
+        if handoff.handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
+            review_args["thread_history"] = self._thread_history_for(handoff)
         reviewed = await self._run_handoff_review(handoff, **review_args)
         if (
             handoff.handoff_strategy != handoffs.HANDOFF_STRATEGY_IMMEDIATE
             or self._handoff_closed
         ):
             return
-        # 评估没跑完时不能替 B 说「没有回应」；但 B 在失败前写下的回传
-        # 仍要交给 A，不能因为评估收尾失败就丢掉。读取失败时既不知道有没有
+        # 评估没跑完时不能替 B 说「没有回应」；B 在决策里写下的回传
+        # 已由 _run_handoff_review 写进线程。读取失败时既不知道有没有
         # 回传，也不能对 A 说「没有回应」，这一轮先不收尾。
         reply_info = self._thread_reply(handoff)
         if reply_info is None:
@@ -1439,9 +1285,44 @@ class WhaleWakePlugin(Star):
         if reviewed or reply:
             await self._finish_thread_round(handoff, reply, turn)
 
+    def _dispatch_handoff_reply(self, handoff: handoffs.Handoff, reply: str) -> None:
+        """把决策里的回传送达来源：immediate 写线程，deferred 进反馈收件箱。"""
+        if handoff.handoff_strategy == handoffs.HANDOFF_STRATEGY_IMMEDIATE:
+            self._append_thread_reply(handoff, reply)
+            return
+        try:
+            queued = self.store.queue_feedback(
+                handoff.platform_id, handoff.target_umo, handoff.source_umo, reply,
+            )
+        except Exception:  # noqa: BLE001 - 反馈写不进去不影响本轮结论
+            logger.warning(LOG_PREFIX + "写入交接反馈失败")
+            return
+        if not queued:
+            logger.warning(LOG_PREFIX + "交接反馈收件箱已满，回传未写入")
+
+    def _append_thread_reply(self, handoff: handoffs.Handoff, reply: str) -> None:
+        """把回传写进线程；参与方不符或到轮次上限就不写。"""
+        platform_id = handoff.platform_id
+        thread_id = handoff.thread_id
+        if not thread_id:
+            return
+        try:
+            messages = self.store.read_thread_messages(thread_id, platform_id=platform_id)
+            if self._thread_participants(messages) != {handoff.source_umo, handoff.target_umo}:
+                return
+            if rejected := self._thread_turn_limit(platform_id, thread_id):
+                logger.info(LOG_PREFIX + f"跳过线程回传：{rejected}")
+                return
+            turn = max(message.turn for message in messages) + 1
+            self.store.write_thread_message(
+                thread_id, platform_id, handoff.target_umo, handoff.source_umo,
+                turn, " ".join(reply.split()),
+            )
+        except Exception:  # noqa: BLE001 - 回传写不进去不影响本轮结论
+            logger.warning(LOG_PREFIX + "写入递话线程回传失败")
+
     async def _run_handoff_review(
-        self, handoff: handoffs.Handoff, *, reply_id: str = "", callback=None,
-        thread_history: str = "",
+        self, handoff: handoffs.Handoff, *, thread_history: str = "",
     ) -> bool:
         """评一轮 B 的交接并处理结果；返回评估是否真的跑出了结果。"""
         platform_id, target_umo = handoff.platform_id, handoff.target_umo
@@ -1460,11 +1341,7 @@ class WhaleWakePlugin(Star):
                 async with deadline:
                     if not await self._handoff_may_review_or_send(handoff):
                         return False
-                    review_args = {"reply_id": reply_id} if reply_id else {}
-                    if callback is not None:
-                        review_args["callback"] = callback
-                    if thread_history:
-                        review_args["thread_history"] = thread_history
+                    review_args = {"thread_history": thread_history} if thread_history else {}
                     decision, platform_name = await handoffs.review(
                         self.context, handoff, self._self_id_for(platform_id), **review_args,
                     )
@@ -1473,6 +1350,8 @@ class WhaleWakePlugin(Star):
                     reviewed = bool(platform_name)
                 if decision is None or deadline.expired():
                     return reviewed
+                if decision.reply:
+                    self._dispatch_handoff_reply(handoff, decision.reply)
                 if await manager.get_curr_conversation_id(target_umo) != cid:
                     return reviewed
                 if decision.message:
@@ -1585,12 +1464,6 @@ class WhaleWakePlugin(Star):
                 handoff.platform_id, handoff.source_umo, token=wake_round
             )
             logger.warning(LOG_PREFIX + "递话线程的下一轮没能投递")
-
-    def _close_handoff_reply(self, reply_id: str) -> None:
-        try:
-            self.store.close_handoff_reply(reply_id)
-        except Exception:  # noqa: BLE001 - unused credentials expire on their own
-            logger.warning(LOG_PREFIX + "清理交接回执权限失败")
 
     def _record_handoff_outcome(self, action: str, handoff: handoffs.Handoff, reason: str) -> None:
         self.store.record_action(

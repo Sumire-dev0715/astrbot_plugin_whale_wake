@@ -294,37 +294,6 @@ async def main():
         thread_kept.append(message)
     saved_thread = dump_messages_with_checkpoints(thread_kept)
 
-    # 线程回传工具走一次真实 FunctionToolExecutor：执行器按
-    # handler(event, **tool_args) 调用，thread_id 是可选参数。
-    executor_called = {}
-
-    async def executor_callback(event, reply_to_handoff="", intent="", thread_id=""):
-        executor_called.update(
-            {
-                "sender": event.get_sender_id(),
-                "reply": reply_to_handoff,
-                "intent": intent,
-                "thread": thread_id,
-            }
-        )
-        return "已回传"
-
-    executor_tool = plugin_handoffs.thread_reply_tool(executor_callback)
-    agent_context = ContextWrapper(
-        context=AstrAgentContext(
-            context=StarContext.__new__(StarContext), event=thread_event
-        )
-    )
-    async with aclosing(
-        FunctionToolExecutor.execute(
-            executor_tool,
-            agent_context,
-            thread_id="thread-compress",
-            intent="真实执行器回传",
-        )
-    ) as results:
-        async for _ in results:
-            pass
     print(
         "WAKE_PIPELINE_JSON "
         + json.dumps(
@@ -350,7 +319,6 @@ async def main():
                 "thread_prompt_none": thread_prompt_none,
                 "thread_message_unsaved": thread_message_unsaved,
                 "thread_compressed": saved_thread,
-                "executor_called": executor_called,
             },
             ensure_ascii=False,
         )
@@ -429,12 +397,6 @@ def test_synthetic_wake_round_reaches_on_llm_request():
     assert "Our previous history conversation summary" in saved_thread
     assert "私密回传" not in saved_thread
     assert '"content": []' not in saved_thread
-    assert payload["executor_called"] == {
-        "sender": "123",
-        "reply": "",
-        "intent": "真实执行器回传",
-        "thread": "thread-compress",
-    }
     # 前提锁在镜像源码上：内置工具在 build_main_agent 里加，钩子在 build 之后
     assert payload["strip_order"] == {
         "build_adds_send_tool": True,

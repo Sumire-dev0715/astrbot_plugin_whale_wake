@@ -454,14 +454,12 @@ def test_astrbot_loads_plugin_and_registers_nine_tools():
     assert "choice" not in sleep_schema.get("required", [])
     properties = parameters["whale_handoff_to_chat"]["properties"]
     assert {name: spec["type"] for name, spec in properties.items()} == {
-        "target": "string", "intent": "string", "reason": "string",
-        "mode": "string", "reply_to_handoff": "string",
-        "handoff_strategy": "string", "thread_id": "string",
+        "target": "string",
+        "intent": "string",
+        "reason": "string",
+        "wait_for_reply": "boolean",
     }
-    for optional in (
-        "mode", "reply_to_handoff", "handoff_strategy", "thread_id",
-    ):
-        assert optional not in parameters["whale_handoff_to_chat"].get("required", [])
+    assert "wait_for_reply" not in parameters["whale_handoff_to_chat"].get("required", [])
     assert "ASCII 数字 0–9" in properties["target"]["description"]
     assert payload["loaded"] is True
     assert payload["hooks"] == EXPECTED_HOOKS
