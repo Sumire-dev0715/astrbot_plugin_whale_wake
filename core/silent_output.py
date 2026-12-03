@@ -1,4 +1,4 @@
-"""Hold a private turn's deliveries until the runner has decided whether to reply."""
+"""Hold a private turn's deliveries until the turn has decided whether to reply."""
 
 from __future__ import annotations
 
@@ -36,11 +36,11 @@ def _discard_turn(event) -> bool:
     return bool(event.get_extra(skip.SKIP_FLAG) or event.get_extra(skip.SUPPRESSED))
 
 
-def _buffer_runner(run_agent):
-    @wraps(run_agent)
-    async def buffered(runner, *args, **kwargs):
-        event = runner.run_context.context.event
-        async with aclosing(run_agent(runner, *args, **kwargs)) as output:
+def _buffer_present(present_turn):
+    @wraps(present_turn)
+    async def buffered(turn, *args, **kwargs):
+        event = turn.input.event
+        async with aclosing(present_turn(turn, *args, **kwargs)) as output:
             if not event.get_extra(ENABLED):
                 async for chain in output:
                     yield chain
@@ -97,18 +97,15 @@ def _buffer_runner(run_agent):
 
 @contextmanager
 def install():
-    # The internal stage imports run_agent directly. Live mode uses the same
-    # function through the feeder in astr_agent_run_util.
-    from astrbot.core import astr_agent_run_util as util
+    # The internal stage imports present_turn as a module-level name, so
+    # replacing it there routes every private turn through the buffer.
     from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
 
-    originals = [(module, module.run_agent) for module in (util, internal)]
-    wrappers = [(module, _buffer_runner(original)) for module, original in originals]
-    for module, wrapper in wrappers:
-        module.run_agent = wrapper
+    original = internal.present_turn
+    wrapper = _buffer_present(original)
+    internal.present_turn = wrapper
     try:
         yield
     finally:
-        for (module, original), (_, wrapper) in zip(originals, wrappers):
-            if module.run_agent is wrapper:
-                module.run_agent = original
+        if internal.present_turn is wrapper:
+            internal.present_turn = original

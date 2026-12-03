@@ -1,9 +1,12 @@
-"""用 AstrBot 4.29.4 的真实加载路径验证插件能实例化、注册 9 个工具。
+"""用 AstrBot 4.30.3 的真实加载路径验证插件能实例化、注册 9 个工具。
 
 仓库测试里的 ``__astrbot_llm_tool__`` 只是桩上的类属性；这里在
 ``--network none`` 的临时容器里导入插件并实例化，读取 AstrBot 自己的
 ``provider.register.llm_tools``，确认注册的正好是 9 个鲸醒工具，并且
-加载完成时打了「[whale_wake] 已加载」。环境里没有 docker 或镜像时跳过。
+加载完成时打了「[whale_wake] 已加载」。同一个进程里再用假的 ``turn`` 和
+``present_turn`` 验证静默缓冲钩子挂在 ``internal.present_turn`` 上。
+环境里没有 docker 或镜像时跳过；没有真实 AstrBot 时，进程内的钩子
+用例也跳过。
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-IMAGE = "astrbot:4.29.4-dev"
+IMAGE = "astrbot:4.30.3-dev"
 
 DRIVER = r"""
 import asyncio
@@ -200,17 +203,34 @@ read_dump = json.dumps(
 )
 
 
-async def delivery_probe(should_skip, streaming, *, fail=False, fail_send=False, placeholder=False):
-    from astrbot.core.astr_agent_run_util import run_agent
-    from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
-    from astrbot.core.message.message_event_result import MessageChain
-    from astrbot.core.provider.entities import LLMResponse
-    from astrbot_plugin_whale_wake.core.silent_output import ENABLED, ON_REPLY_SENT
+from astrbot.core import agent_output  # noqa: E402
+from astrbot.core.message.message_event_result import (  # noqa: E402
+    MessageChain,
+    MessageEventResult,
+    ResultContentType,
+)
+from astrbot.core.pipeline.process_stage.method.agent_sub_stages import (  # noqa: E402
+    internal,
+)
+from astrbot.core.provider.entities import LLMResponse  # noqa: E402
 
-    assert internal.run_agent is not run_agent or hasattr(run_agent, "__wrapped__")
-    output = []
+# 插件构造时 install() 已经把 internal.present_turn 换成缓冲版
+patched_on_load = internal.present_turn is not agent_output.present_turn
+wrapped_real = internal.present_turn.__wrapped__ is agent_output.present_turn
+plugin._silent_output.__exit__(None, None, None)
+plugin._silent_output = None
+restored_on_exit = internal.present_turn is agent_output.present_turn
+
+
+# 用假的 turn/present_turn 跑一遍静默缓冲，返回实际发出去的链。
+async def delivery_probe(mode, streaming=False):
+    from astrbot_plugin_whale_wake.core import silent_output
+    from astrbot_plugin_whale_wake.core.silent_output import ENABLED
+
+    delivered = []
+    seen = {}
     event = HookEvent()
-    event.set_extra(ENABLED, True)
+    event.set_extra(ENABLED, mode != "pass")
     event.get_platform_id = event.get_platform_name = lambda: "webchat"
     event.get_sender_name = lambda: "测试用户"
     event.unified_msg_origin = "webchat:FriendMessage:001"
@@ -221,85 +241,134 @@ async def delivery_probe(should_skip, streaming, *, fail=False, fail_send=False,
     event.clear_result = lambda: event.set_result(None)
 
     async def send(chain):
-        output.append(chain.get_plain_text())
+        delivered.append(chain.get_plain_text())
 
     event.send = send
-    confirmed = []
-    event.set_extra(ON_REPLY_SENT, lambda: confirmed.append(True))
+    turn = types.SimpleNamespace(input=types.SimpleNamespace(event=event))
 
-    async def ignore_completion(*args):
-        pass
-
-    class Runner:
-        agent_hooks = types.SimpleNamespace(on_agent_done=ignore_completion)
-        run_context = types.SimpleNamespace(context=types.SimpleNamespace(event=event))
-        finished = False
-        def done(self):
-            return self.finished
-        def request_stop(self):
-            pass
-        async def step(self):
-            if placeholder:
-                text = "（这次也不回）"
-                if streaming:
-                    for part in ("（这次", "也不回）"):
-                        yield types.SimpleNamespace(
-                            type="streaming_delta", data={"chain": MessageChain().message(part)}
-                        )
-                turn = types.SimpleNamespace(messages=[Message(role="user", content="再次打招呼")])
-                event.set_extra(skip_module.SKIP_BEGIN, skip_module.mark_begin(turn))
-                turn.messages.append(Message(role="assistant", content=text))
-                response = LLMResponse(role="assistant", completion_text=text)
-                await plugin.rewrite_skip_turn(event, turn, response)
-                assert [message.role for message in turn.messages] == ["user"]
-                assert not response.completion_text and not response.result_chain
-                self.finished = True
-                return
-            yield types.SimpleNamespace(
-                type="streaming_delta" if streaming else "llm_result",
-                data={"chain": MessageChain().message("草稿")},
+    async def present(turn, *args, **kwargs):
+        # 真实 present_turn 的签名是 (turn, *, streaming, ...)
+        assert turn.input.event is event
+        assert args == ()
+        seen["streaming"] = kwargs.get("streaming")
+        if mode == "direct":
+            # 发送工具在回合中间直接 event.send：必须等回合结束再发，
+            # 占位链不能漏给用户
+            await event.send(MessageChain().message("（这次也不回）"))
+            await event.send(MessageChain().message("工具直发"))
+            seen["delivered_mid"] = list(delivered)
+            return
+        if mode == "raise":
+            yield MessageChain().message("草稿")
+            raise RuntimeError("terminal-test-error")
+        if mode == "placeholder":
+            yield MessageChain().message("（这次")
+            yield MessageChain().message("也不回）")
+            run_context = types.SimpleNamespace(
+                messages=[Message(role="user", content="再次打招呼")]
             )
-            yield types.SimpleNamespace(type="tool_call", data={"chain": MessageChain().message("工具状态")})
-            assert output == []
-            self.finished = True
-            if fail:
-                raise RuntimeError("terminal-test-error")
-            if should_skip:
-                event.set_extra(skip_module.SUPPRESSED, True)
-                yield types.SimpleNamespace(type="aborted", data={})
-            else:
-                yield types.SimpleNamespace(
-                    type="streaming_delta" if streaming else "llm_result",
-                    data={"chain": MessageChain().message("正式回复")},
-                )
+            event.set_extra(
+                skip_module.SKIP_BEGIN, skip_module.mark_begin(run_context)
+            )
+            run_context.messages.append(
+                Message(role="assistant", content="（这次也不回）")
+            )
+            response = LLMResponse(role="assistant", completion_text="（这次也不回）")
+            await plugin.rewrite_skip_turn(event, run_context, response)
+            assert [message.role for message in run_context.messages] == ["user"]
+            assert not response.completion_text and not response.result_chain
+            seen["delivered_mid"] = list(delivered)
+            return
+        yield MessageChain().message("草稿")
+        seen["delivered_mid"] = list(delivered)
+        if mode == "skip":
+            event.set_extra(skip_module.SUPPRESSED, True)
+            return
+        yield MessageChain().message("正式回复")
 
-    runner = Runner()
-    runner.streaming = streaming
-    async for chain in internal.run_agent(runner):
-        if chain.chain:
-            if not streaming:
-                assert event.get_result().chain == chain.chain
-            if not streaming:
-                if fail_send:
+    terminal = MessageEventResult().set_result_content_type(
+        ResultContentType.AGENT_RUNNER_ERROR
+    )
+    stream_result = None
+    if streaming:
+        # internal.py 在流式模式下先把整条异步流挂到事件结果上
+        stream_result = MessageEventResult().set_result_content_type(
+            ResultContentType.STREAMING_RESULT
+        )
+        stream_result.set_async_stream(iter(()))
+        event.set_result(stream_result)
+    elif mode == "terminal":
+        # AstrBot 可能只在事件上留一个最终错误，不把错误当链发出来
+        event.set_result(terminal)
+
+    internal.present_turn = present
+    error = None
+    try:
+        with silent_output.install():
+            assert internal.present_turn is not present
+            assert internal.present_turn.__wrapped__ is present
+            async for chain in internal.present_turn(turn, streaming=streaming):
+                if streaming:
+                    delivered.append(chain.get_plain_text())
                     continue
+                # 模拟 internal.py：结果由消费侧设置，再交给 respond 阶段发送
+                event.set_result(
+                    MessageEventResult(
+                        chain=chain.chain,
+                        result_content_type=ResultContentType.LLM_RESULT,
+                    )
+                )
                 await event.send(chain)
-            else:
-                output.append(chain.get_plain_text())
+                event.clear_result()
+    except RuntimeError as exc:
+        error = str(exc)
+    finally:
+        assert internal.present_turn is present
     assert event.send is send
-    if fail:
-        assert "terminal-test-error" in event.get_result().get_plain_text()
-    assert len(confirmed) == (0 if streaming or should_skip or fail_send or placeholder else 1 if fail else 2)
-    return output
+    return {
+        "delivered": delivered,
+        "mid": seen.get("delivered_mid"),
+        "streaming": seen.get("streaming"),
+        "error": error,
+        "terminal": (event.get_result() is terminal) if mode == "terminal" else None,
+        "stream_result_kept": (event.get_result() is stream_result)
+        if streaming
+        else None,
+    }
 
-assert asyncio.run(delivery_probe(True, False)) == []
-assert asyncio.run(delivery_probe(True, True)) == []
-for _ in range(3):
-    assert asyncio.run(delivery_probe(False, False, placeholder=True)) == []
-    assert asyncio.run(delivery_probe(False, True, placeholder=True)) == []
-assert asyncio.run(delivery_probe(False, False)) == ["草稿", "工具状态", "正式回复"]
-assert asyncio.run(delivery_probe(False, True)) == ["草稿", "工具状态", "正式回复"]
-assert asyncio.run(delivery_probe(False, False, fail=True)) == ["草稿", "工具状态"]
-assert asyncio.run(delivery_probe(False, False, fail_send=True)) == ["工具状态"]
+
+probe_pass = asyncio.run(delivery_probe("pass"))
+probe_buffered = asyncio.run(delivery_probe("buffer"))
+probe_streaming = asyncio.run(delivery_probe("buffer", streaming=True))
+probe_skip = asyncio.run(delivery_probe("skip"))
+probe_placeholder = asyncio.run(delivery_probe("placeholder"))
+probe_direct = asyncio.run(delivery_probe("direct"))
+probe_raise = asyncio.run(delivery_probe("raise"))
+probe_terminal = asyncio.run(delivery_probe("terminal"))
+
+# 关闭 ENABLED：链边产边发，不缓冲
+assert probe_pass["delivered"] == ["草稿", "正式回复"]
+assert probe_pass["mid"] == ["草稿"]
+assert probe_pass["streaming"] is False
+# 打开 ENABLED：回合跑完前一条都不发，跑完按原顺序补发
+assert probe_buffered["delivered"] == ["草稿", "正式回复"]
+assert probe_buffered["mid"] == []
+assert probe_streaming["delivered"] == ["草稿", "正式回复"]
+assert probe_streaming["mid"] == []
+assert probe_streaming["streaming"] is True
+assert probe_streaming["stream_result_kept"] is True
+# 不回 / 占位链：一条都不发
+assert probe_skip["delivered"] == []
+assert probe_placeholder["delivered"] == []
+# 回合中间的直发也压到回合结束后再发，占位链过滤掉
+assert probe_direct["delivered"] == ["工具直发"]
+assert probe_direct["mid"] == []
+# present_turn 抛错时不把半截草稿漏出去，异常照常上抛
+assert probe_raise["delivered"] == []
+assert probe_raise["error"] == "terminal-test-error"
+# 最终错误留在事件上，不被前面的草稿覆盖
+assert probe_terminal["delivered"] == ["草稿", "正式回复"]
+assert probe_terminal["terminal"] is True
 
 ours = [
     handler
@@ -353,6 +422,19 @@ print(
                 "roles": read_roles,
                 "has_content": "其他私聊的内容" in read_dump,
             },
+            "silent_output": {
+                "patched_on_load": patched_on_load,
+                "wrapped_real": wrapped_real,
+                "restored_on_exit": restored_on_exit,
+                "pass": probe_pass,
+                "buffered": probe_buffered,
+                "streaming": probe_streaming,
+                "skip": probe_skip,
+                "placeholder": probe_placeholder,
+                "direct": probe_direct,
+                "raise": probe_raise,
+                "terminal": probe_terminal,
+            },
         }
     )
 )
@@ -392,6 +474,121 @@ EXPECTED_HOOKS = [
     "whale_unblock_contact",
 ]
 
+# 没有 docker 的机器（比如 astrbot 容器内部）直接跑这段：只要真实的 AstrBot
+# 能导入，就用假的 turn/present_turn 验证 install() 换的是 present_turn。
+HOOK_PROBE = r"""
+import asyncio
+import json
+import os
+import sys
+import types
+
+try:
+    import astrbot  # noqa: F401
+except ImportError:
+    raise SystemExit(86)
+
+package = types.ModuleType("whale_wake_hook_probe")
+package.__path__ = [os.getcwd()]
+sys.modules["whale_wake_hook_probe"] = package
+
+from astrbot.core import agent_output
+from astrbot.core.message.message_event_result import (
+    MessageChain,
+    MessageEventResult,
+    ResultContentType,
+)
+from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
+from whale_wake_hook_probe.core import silent_output, skip
+from whale_wake_hook_probe.core.silent_output import ENABLED
+
+
+class Event:
+    def __init__(self):
+        self._extras = {}
+        self._result = None
+        self.sent = []
+
+    def get_extra(self, key=None, default=None):
+        if key is None:
+            return dict(self._extras)
+        return self._extras.get(key, default)
+
+    def set_extra(self, key, value):
+        self._extras[key] = value
+
+    def is_stopped(self):
+        return False
+
+    def get_result(self):
+        return self._result
+
+    def set_result(self, result):
+        self._result = result
+
+    def clear_result(self):
+        self._result = None
+
+    async def send(self, chain):
+        self.sent.append(chain.get_plain_text())
+
+
+async def run(enabled, skip_turn=False, direct=False):
+    event = Event()
+    event.set_extra(ENABLED, enabled)
+    turn = types.SimpleNamespace(input=types.SimpleNamespace(event=event))
+    seen = {}
+
+    async def present(turn, *args, **kwargs):
+        assert turn.input.event is event
+        if direct:
+            await event.send(MessageChain().message("（这次也不回）"))
+            await event.send(MessageChain().message("工具直发"))
+            seen["mid"] = list(event.sent)
+            return
+        yield MessageChain().message("草稿")
+        seen["mid"] = list(event.sent)
+        if skip_turn:
+            event.set_extra(skip.SUPPRESSED, True)
+            return
+        yield MessageChain().message("正式回复")
+
+    internal.present_turn = present
+    with silent_output.install():
+        assert internal.present_turn is not present
+        assert internal.present_turn.__wrapped__ is present
+        async for chain in internal.present_turn(turn, streaming=False):
+            # 结果由消费侧设置，和 internal.py 的收尾一样
+            event.set_result(
+                MessageEventResult(
+                    chain=chain.chain,
+                    result_content_type=ResultContentType.LLM_RESULT,
+                )
+            )
+            await event.send(chain)
+            event.clear_result()
+    assert internal.present_turn is present
+    assert event.get_result() is None
+    return {"sent": event.sent, "mid": seen.get("mid")}
+
+
+async def main():
+    original = internal.present_turn
+    with silent_output.install():
+        assert internal.present_turn is not original
+        assert internal.present_turn.__wrapped__ is original
+    assert internal.present_turn is original
+    return {
+        "buffered": await run(True),
+        "passthrough": await run(False),
+        "skipped": await run(True, skip_turn=True),
+        "direct": await run(True, direct=True),
+    }
+
+
+print("HOOK_JSON " + json.dumps(asyncio.run(main()), ensure_ascii=False))
+"""
+
 
 def _docker_ready() -> bool:
     if shutil.which("docker") is None:
@@ -409,7 +606,7 @@ def _docker_ready() -> bool:
 
 
 @pytest.mark.skipif(
-    not _docker_ready(), reason="需要 docker 与 astrbot:4.29.4-dev 镜像"
+    not _docker_ready(), reason="需要 docker 与 astrbot:4.30.3-dev 镜像"
 )
 def test_astrbot_loads_plugin_and_registers_nine_tools():
     completed = subprocess.run(
@@ -486,3 +683,56 @@ def test_astrbot_loads_plugin_and_registers_nine_tools():
         "roles": ["system", "user", "assistant"],
         "has_content": False,
     }
+    # 静默缓冲钩子挂在 internal.present_turn 上：install 替换、退出恢复
+    silent = payload["silent_output"]
+    assert silent["patched_on_load"] is True
+    assert silent["wrapped_real"] is True
+    assert silent["restored_on_exit"] is True
+    # 关闭 ENABLED 边产边发；打开后整轮跑完再按原顺序补发
+    assert silent["pass"] == {
+        "delivered": ["草稿", "正式回复"],
+        "mid": ["草稿"],
+        "streaming": False,
+        "error": None,
+        "terminal": None,
+        "stream_result_kept": None,
+    }
+    assert silent["buffered"]["delivered"] == ["草稿", "正式回复"]
+    assert silent["buffered"]["mid"] == []
+    assert silent["streaming"]["delivered"] == ["草稿", "正式回复"]
+    assert silent["streaming"]["mid"] == []
+    assert silent["streaming"]["stream_result_kept"] is True
+    # 不回 / 占位链一条都不发；回合中间的直发压到回合结束后，占位链过滤
+    assert silent["skip"]["delivered"] == []
+    assert silent["placeholder"]["delivered"] == []
+    assert silent["direct"]["delivered"] == ["工具直发"]
+    # present_turn 抛错时半截草稿不外漏；最终错误不被草稿覆盖
+    assert silent["raise"]["delivered"] == []
+    assert silent["raise"]["error"] == "terminal-test-error"
+    assert silent["terminal"]["delivered"] == ["草稿", "正式回复"]
+    assert silent["terminal"]["terminal"] is True
+
+
+def test_silent_output_hook_uses_present_turn():
+    """在真实 AstrBot 里用假 turn 验证 install() 与缓冲语义。"""
+    completed = subprocess.run(
+        [sys.executable, "-c", HOOK_PROBE],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if completed.returncode == 86:
+        pytest.skip("当前环境没有可导入的 AstrBot")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    lines = [
+        line
+        for line in completed.stdout.splitlines()
+        if line.startswith("HOOK_JSON ")
+    ]
+    assert lines, completed.stdout + completed.stderr
+    payload = json.loads(lines[-1][len("HOOK_JSON ") :])
+    assert payload["buffered"] == {"sent": ["草稿", "正式回复"], "mid": []}
+    assert payload["passthrough"] == {"sent": ["草稿", "正式回复"], "mid": ["草稿"]}
+    assert payload["skipped"] == {"sent": [], "mid": []}
+    assert payload["direct"] == {"sent": ["工具直发"], "mid": []}
