@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 
 from . import skip
+
+logger = logging.getLogger(__name__)
 
 ENABLED = "_whale_buffer_output"
 ON_REPLY_SENT = "_whale_on_reply_sent"
@@ -69,6 +72,29 @@ def _buffer_present(present_turn):
                 if callback and getattr(chain, "chain", None):
                     callback()
 
+            # AstrBot sets the result for each replayed chain only after it has
+            # consumed it, so a non-empty result chain means the reply is about
+            # to go out: confirm the turn once, then let the caller's result
+            # through untouched.
+            original_set_result = event.set_result
+            confirmed = False
+
+            def mark_sent(result):
+                nonlocal confirmed
+                if not confirmed and getattr(result, "chain", None):
+                    confirmed = True
+                    callback = event.get_extra(ON_REPLY_SENT)
+                    event.set_extra(ON_REPLY_SENT, None)
+                    if callback:
+                        try:
+                            callback()
+                        except Exception:
+                            logger.debug(
+                                "ON_REPLY_SENT callback failed", exc_info=True
+                            )
+                return original_set_result(result)
+
+            event.set_result = mark_sent
             try:
                 for delivery in deliveries:
                     if event.is_stopped():
@@ -87,6 +113,8 @@ def _buffer_present(present_turn):
                     else:
                         yield delivery.chain
             finally:
+                if event.set_result is mark_sent:
+                    event.set_result = original_set_result
                 if terminal_result is not None:
                     event.set_result(terminal_result)
                 else:

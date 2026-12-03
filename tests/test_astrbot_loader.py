@@ -500,7 +500,7 @@ from astrbot.core.message.message_event_result import (
 )
 from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
 from whale_wake_hook_probe.core import silent_output, skip
-from whale_wake_hook_probe.core.silent_output import ENABLED
+from whale_wake_hook_probe.core.silent_output import ENABLED, ON_REPLY_SENT
 
 
 class Event:
@@ -572,6 +572,85 @@ async def run(enabled, skip_turn=False, direct=False):
     return {"sent": event.sent, "mid": seen.get("mid")}
 
 
+async def run_confirm():
+    event = Event()
+    event.set_extra(ENABLED, True)
+    calls = []
+    event.set_extra(ON_REPLY_SENT, lambda: calls.append(True))
+    turn = types.SimpleNamespace(input=types.SimpleNamespace(event=event))
+
+    async def present(turn, *args, **kwargs):
+        yield MessageChain().message("草稿")
+        yield MessageChain().message("正式回复")
+
+    internal.present_turn = present
+    with silent_output.install():
+        async for chain in internal.present_turn(turn, streaming=False):
+            # internal.py 的非流式分支：消费完链之后才设置结果
+            event.set_result(
+                MessageEventResult(
+                    chain=chain.chain,
+                    result_content_type=ResultContentType.LLM_RESULT,
+                )
+            )
+            await event.send(chain)
+            event.clear_result()
+    return {
+        "calls": len(calls),
+        "sent": event.sent,
+        "extra": event.get_extra(ON_REPLY_SENT),
+    }
+
+
+async def run_streaming_only():
+    event = Event()
+    event.set_extra(ENABLED, True)
+    calls = []
+    event.set_extra(ON_REPLY_SENT, lambda: calls.append(True))
+    turn = types.SimpleNamespace(input=types.SimpleNamespace(event=event))
+
+    async def present(turn, *args, **kwargs):
+        yield MessageChain().message("正文")
+
+    internal.present_turn = present
+    with silent_output.install():
+        async for chain in internal.present_turn(turn, streaming=True):
+            # 流式中间态：结果链为空，不算发出正文
+            event.set_result(
+                MessageEventResult().set_result_content_type(
+                    ResultContentType.STREAMING_RESULT
+                )
+            )
+            await event.send(chain)
+    return {"calls": len(calls)}
+
+
+async def run_discarded():
+    event = Event()
+    event.set_extra(ENABLED, True)
+    calls = []
+    event.set_extra(ON_REPLY_SENT, lambda: calls.append(True))
+    turn = types.SimpleNamespace(input=types.SimpleNamespace(event=event))
+
+    async def present(turn, *args, **kwargs):
+        yield MessageChain().message("正文")
+        event.set_extra(skip.SUPPRESSED, True)
+
+    internal.present_turn = present
+    with silent_output.install():
+        async for chain in internal.present_turn(turn, streaming=False):
+            event.set_result(
+                MessageEventResult(
+                    chain=chain.chain,
+                    result_content_type=ResultContentType.LLM_RESULT,
+                )
+            )
+            await event.send(chain)
+    # 被丢弃的轮次不能留下 set_result 包装
+    event.set_result(MessageEventResult(chain=MessageChain().message("正文").chain))
+    return {"calls": len(calls), "sent": event.sent}
+
+
 async def main():
     original = internal.present_turn
     with silent_output.install():
@@ -583,6 +662,9 @@ async def main():
         "passthrough": await run(False),
         "skipped": await run(True, skip_turn=True),
         "direct": await run(True, direct=True),
+        "confirm": await run_confirm(),
+        "streaming_only": await run_streaming_only(),
+        "discarded": await run_discarded(),
     }
 
 
@@ -713,8 +795,14 @@ def test_astrbot_loads_plugin_and_registers_nine_tools():
     assert silent["terminal"]["terminal"] is True
 
 
-def test_silent_output_hook_uses_present_turn():
-    """在真实 AstrBot 里用假 turn 验证 install() 与缓冲语义。"""
+_HOOK_PAYLOAD: dict | None = None
+
+
+def _hook_probe_payload() -> dict:
+    """跑一次 HOOK_PROBE，多个用例共用结果。"""
+    global _HOOK_PAYLOAD
+    if _HOOK_PAYLOAD is not None:
+        return _HOOK_PAYLOAD
     completed = subprocess.run(
         [sys.executable, "-c", HOOK_PROBE],
         cwd=ROOT,
@@ -731,8 +819,31 @@ def test_silent_output_hook_uses_present_turn():
         if line.startswith("HOOK_JSON ")
     ]
     assert lines, completed.stdout + completed.stderr
-    payload = json.loads(lines[-1][len("HOOK_JSON ") :])
+    _HOOK_PAYLOAD = json.loads(lines[-1][len("HOOK_JSON ") :])
+    return _HOOK_PAYLOAD
+
+
+def test_silent_output_hook_uses_present_turn():
+    """在真实 AstrBot 里用假 turn 验证 install() 与缓冲语义。"""
+    payload = _hook_probe_payload()
     assert payload["buffered"] == {"sent": ["草稿", "正式回复"], "mid": []}
     assert payload["passthrough"] == {"sent": ["草稿", "正式回复"], "mid": ["草稿"]}
     assert payload["skipped"] == {"sent": [], "mid": []}
     assert payload["direct"] == {"sent": ["工具直发"], "mid": []}
+
+
+def test_silent_output_confirms_send_once():
+    """消费方给带正文的结果时，发送确认回调恰好触发一次。"""
+    payload = _hook_probe_payload()
+    assert payload["confirm"] == {
+        "calls": 1,
+        "sent": ["草稿", "正式回复"],
+        "extra": None,
+    }
+
+
+def test_silent_output_skips_confirm_without_body():
+    """只有流式中间态或整轮被丢弃时，不能触发发送确认回调。"""
+    payload = _hook_probe_payload()
+    assert payload["streaming_only"] == {"calls": 0}
+    assert payload["discarded"] == {"calls": 0, "sent": []}
